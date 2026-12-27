@@ -1,0 +1,48 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: magician
+      POSTGRES_PASSWORD: magician
+      POSTGRES_DB: magician
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U magician -d magician"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${PORT:-8080}:8080"
+    environment:
+      PORT: "8080"
+      RUST_LOG: "${RUST_LOG:-info,magician_backend=debug}"
+      DATABASE_URL: "postgres://magician:magician@postgres:5432/magician"
+      APP_BASE_URL: "${APP_BASE_URL:-http://localhost:5173}"
+      ALLOWED_ORIGINS: "${ALLOWED_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}"
+      API_AUTH_TOKEN: "${API_AUTH_TOKEN:-}"
+      DEFAULT_OWNER_ID: "${DEFAULT_OWNER_ID:-default}"
+      # Use "-" (not ":-") so explicit INSTAGRAM_OWNER_ID="" enables per-sender ig:<sender_id> isolation.
+      INSTAGRAM_OWNER_ID: "${INSTAGRAM_OWNER_ID-default}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      GEMINI_MODEL: "${GEMINI_MODEL:-gemini-2.5-flash}"
+      MEDIA_MAX_BYTES: "${MEDIA_MAX_BYTES:-14680064}"
+      INSTAGRAM_VERIFY_TOKEN: "${INSTAGRAM_VERIFY_TOKEN:-change-me-verify-token}"
+      INSTAGRAM_APP_SECRET: "${INSTAGRAM_APP_SECRET:-change-me-app-secret}"
+      INSTAGRAM_ACCESS_TOKEN: "${INSTAGRAM_ACCESS_TOKEN:-}"
+      INSTAGRAM_GRAPH_API_BASE: "${INSTAGRAM_GRAPH_API_BASE:-https://graph.facebook.com/v21.0}"
+
+volumes:
+  postgres_data:
