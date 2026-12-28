@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -12,15 +13,27 @@ use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use tracing::{debug, warn};
+use url::{Host, Url};
 use uuid::Uuid;
 
 use crate::domain::{validate_cover_image, MAX_COVER_IMAGE_LEN};
-use crate::gemini::{sanitize_cover_timestamp_seconds, TemporaryMedia};
+use crate::gemini::{
+    fetch_https_pinned, is_blocked_hostname, is_blocked_ip, sanitize_cover_timestamp_seconds,
+    AiError, TemporaryMedia,
+};
+use crate::instagram::{
+    is_allowed_instagram_html_url, is_instagram_https_permalink, is_meta_media_cdn_host,
+};
 
 const DEFAULT_FFMPEG_BIN: &str = "ffmpeg";
 const DEFAULT_FFMPEG_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_TOTAL_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_MAX_CONCURRENT_EXTRACTIONS: usize = 1;
+pub const OG_HTML_MAX_BYTES: usize = 2 * 1024 * 1024;
+const OG_IMAGE_MAX_BYTES: usize = 5 * 1024 * 1024;
+const OG_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+const OG_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const OG_USER_AGENT: &str = "facebookexternalhit/1.1";
 #[derive(Debug, Clone, Copy)]
 struct FrameProfile {
     max_width: u32,
@@ -660,4 +673,554 @@ impl Drop for TempMediaFile {
             let _ = std::fs::remove_file(&self.path);
         }
     }
+}
+
+/// Fetches an Instagram post's `og:image` cover photo into memory with SSRF protection.
+/// Implementations are best-effort; pipeline callers must treat `Ok(None)` and errors as non-fatal.
+#[async_trait]
+pub trait OgImageFetcher: Send + Sync {
+    async fn fetch_og_image(&self, source_url: &str) -> Result<Option<TemporaryMedia>, AiError>;
+}
+
+/// No-op `og:image` fetcher used when `AUTO_COVER_THUMBNAIL=false` or in unit tests without network fetches.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopOgImageFetcher;
+
+#[async_trait]
+impl OgImageFetcher for NoopOgImageFetcher {
+    async fn fetch_og_image(&self, _source_url: &str) -> Result<Option<TemporaryMedia>, AiError> {
+        Ok(None)
+    }
+}
+
+/// SSRF-hardened `og:image` fetcher for public Instagram permalinks.
+/// Restricts HTML fetches strictly to Instagram HTTPS permalinks with `facebookexternalhit/1.1`
+/// and downloads the extracted `og:image` URL via DNS-pinned HTTPS fetches.
+#[derive(Debug, Clone)]
+pub struct HttpOgImageFetcher {
+    max_html_bytes: usize,
+    max_image_bytes: usize,
+    timeout: Duration,
+}
+
+impl HttpOgImageFetcher {
+    pub fn new(media_max_bytes: usize) -> Self {
+        Self {
+            max_html_bytes: OG_HTML_MAX_BYTES,
+            max_image_bytes: media_max_bytes.clamp(1, OG_IMAGE_MAX_BYTES),
+            timeout: OG_FETCH_TIMEOUT,
+        }
+    }
+}
+
+#[async_trait]
+impl OgImageFetcher for HttpOgImageFetcher {
+    async fn fetch_og_image(&self, source_url: &str) -> Result<Option<TemporaryMedia>, AiError> {
+        if !is_instagram_https_permalink(source_url) {
+            return Ok(None);
+        }
+
+        let total_deadline = Instant::now() + self.timeout;
+        let remaining_or_timeout = || -> Result<Duration, AiError> {
+            total_deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| AiError::MediaFetch("og:image fetch timed out".to_string()))
+        };
+
+        let html_payload = fetch_https_pinned(
+            source_url,
+            self.max_html_bytes,
+            remaining_or_timeout()?,
+            OG_CONNECT_TIMEOUT,
+            Some(OG_USER_AGENT),
+            |hop_url| {
+                if is_allowed_instagram_html_url(hop_url) {
+                    Ok(())
+                } else {
+                    Err(AiError::SsrfBlocked(format!(
+                        "disallowed Instagram HTML redirect target: {}",
+                        hop_url.host_str().unwrap_or("<missing>")
+                    )))
+                }
+            },
+        )
+        .await?;
+
+        let final_path = html_payload.final_url.path().to_ascii_lowercase();
+        if final_path == "/accounts/login" || final_path.starts_with("/accounts/login/") {
+            debug!("Instagram permalink redirected to login page; skipping og:image extraction");
+            return Ok(None);
+        }
+
+        if let Some(ref ct) = html_payload.content_type {
+            let lower_ct = ct.to_ascii_lowercase();
+            if lower_ct != "text/html" && lower_ct != "application/xhtml+xml" {
+                debug!(
+                    content_type = %ct,
+                    "ignoring non-HTML response while fetching Instagram og:image"
+                );
+                return Ok(None);
+            }
+        }
+
+        let html = String::from_utf8_lossy(&html_payload.bytes);
+        let Some(og_image_url) = extract_og_image_url(&html) else {
+            return Ok(None);
+        };
+
+        let img_payload = fetch_https_pinned(
+            &og_image_url,
+            self.max_image_bytes,
+            remaining_or_timeout()?,
+            OG_CONNECT_TIMEOUT,
+            None,
+            |hop_url| {
+                if is_allowed_og_image_url(hop_url.as_str()) {
+                    Ok(())
+                } else {
+                    Err(AiError::SsrfBlocked(format!(
+                        "disallowed og:image redirect target: {}",
+                        hop_url.host_str().unwrap_or("<missing>")
+                    )))
+                }
+            },
+        )
+        .await?;
+
+        let Some(mime_type) = detect_image_mime(&img_payload.bytes) else {
+            warn!(
+                byte_len = img_payload.bytes.len(),
+                content_type = img_payload.content_type.as_deref().unwrap_or(""),
+                "discarding og:image response with unrecognized image magic bytes"
+            );
+            return Ok(None);
+        };
+
+        Ok(Some(TemporaryMedia {
+            bytes: img_payload.bytes,
+            mime_type: mime_type.to_string(),
+        }))
+    }
+}
+
+/// Validates that an extracted `og:image` URL is a safe public `https://` image URL
+/// (port 443, either on a Meta/Instagram media CDN host or ending with a supported image extension,
+/// and never targeting local/internal hostnames or private/non-public IP literals).
+pub fn is_allowed_og_image_url(raw_url: &str) -> bool {
+    parse_allowed_og_image_url(raw_url).is_some()
+}
+
+fn parse_allowed_og_image_url(raw_url: &str) -> Option<String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+
+    let parsed = Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port_or_known_default() != Some(443)
+    {
+        return None;
+    }
+
+    let is_meta_cdn = match parsed.host()? {
+        Host::Ipv4(v4) => {
+            if is_blocked_ip(IpAddr::V4(v4)) {
+                return None;
+            }
+            false
+        }
+        Host::Ipv6(v6) => {
+            if is_blocked_ip(IpAddr::V6(v6)) {
+                return None;
+            }
+            false
+        }
+        Host::Domain(domain) => {
+            if is_blocked_hostname(domain) {
+                return None;
+            }
+            is_meta_media_cdn_host(domain)
+        }
+    };
+
+    if is_meta_cdn {
+        return Some(parsed.to_string());
+    }
+
+    let path = parsed.path().to_ascii_lowercase();
+    if [".jpg", ".jpeg", ".png", ".webp"]
+        .iter()
+        .any(|ext| path.ends_with(ext))
+    {
+        return Some(parsed.to_string());
+    }
+
+    None
+}
+
+/// Decodes common named and numeric HTML character references in a single pass.
+pub fn decode_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+
+    while let Some(amp_idx) = rest.find('&') {
+        out.push_str(&rest[..amp_idx]);
+        let after_amp = &rest[amp_idx..];
+
+        let mut decoded = None;
+        let max_scan = after_amp.len().min(16);
+        if let Some(semi_idx) = after_amp.as_bytes()[..max_scan]
+            .iter()
+            .position(|&b| b == b';')
+        {
+            let entity = &after_amp[1..semi_idx];
+            if !entity.is_empty()
+                && !entity.contains('&')
+                && !entity.chars().any(char::is_whitespace)
+            {
+                decoded = decode_single_entity(entity).map(|ch| (ch, semi_idx + 1));
+            }
+        }
+
+        if let Some((ch, consumed)) = decoded {
+            out.push(ch);
+            rest = &after_amp[consumed..];
+        } else {
+            out.push('&');
+            rest = &after_amp[1..];
+        }
+    }
+
+    out.push_str(rest);
+    out
+}
+
+fn decode_single_entity(entity: &str) -> Option<char> {
+    if entity.eq_ignore_ascii_case("amp") {
+        return Some('&');
+    }
+    if entity.eq_ignore_ascii_case("quot") {
+        return Some('"');
+    }
+    if entity.eq_ignore_ascii_case("apos") {
+        return Some('\'');
+    }
+    if entity.eq_ignore_ascii_case("lt") {
+        return Some('<');
+    }
+    if entity.eq_ignore_ascii_case("gt") {
+        return Some('>');
+    }
+    if entity.eq_ignore_ascii_case("nbsp") {
+        return Some('\u{00A0}');
+    }
+
+    if let Some(hex_digits) = entity
+        .strip_prefix("#x")
+        .or_else(|| entity.strip_prefix("#X"))
+    {
+        if hex_digits.is_empty() || hex_digits.len() > 6 {
+            return None;
+        }
+        let code = u32::from_str_radix(hex_digits, 16).ok()?;
+        return filter_safe_decoded_char(code);
+    }
+
+    if let Some(dec_digits) = entity.strip_prefix('#') {
+        if dec_digits.is_empty() || dec_digits.len() > 7 {
+            return None;
+        }
+        let code = dec_digits.parse::<u32>().ok()?;
+        return filter_safe_decoded_char(code);
+    }
+
+    None
+}
+
+fn filter_safe_decoded_char(code: u32) -> Option<char> {
+    if code == 0 {
+        return None;
+    }
+    char::from_u32(code).filter(|c| !c.is_control())
+}
+
+/// Extracts and validates the best `og:image` (or fallback `twitter:image`) HTTPS URL from HTML.
+/// Operates in linear time without regex backtracking and skips HTML comments, `<script>`, and `<style>`.
+pub fn extract_og_image_url(html: &str) -> Option<String> {
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut fallback: Option<String> = None;
+
+    while i < len {
+        let Some(rel_lt) = bytes[i..].iter().position(|&b| b == b'<') else {
+            break;
+        };
+        i += rel_lt;
+
+        if bytes[i..].starts_with(b"<!--") {
+            match find_ascii_subslice(&bytes[i + 4..], b"-->") {
+                Some(rel_end) => {
+                    i = i + 4 + rel_end + 3;
+                    continue;
+                }
+                None => break,
+            }
+        }
+
+        if starts_with_tag_name(&bytes[i..], b"script") {
+            i = skip_raw_text_element(bytes, i + 7, b"script");
+            continue;
+        }
+
+        if starts_with_tag_name(&bytes[i..], b"style") {
+            i = skip_raw_text_element(bytes, i + 6, b"style");
+            continue;
+        }
+
+        if starts_with_tag_name(&bytes[i..], b"meta") {
+            let attr_start = i + 5;
+            let Some(tag_end) = find_tag_end(bytes, attr_start) else {
+                break;
+            };
+
+            let attr_str = &html[attr_start..tag_end];
+            if let Some((priority, content)) = parse_meta_image_candidate(attr_str) {
+                let decoded = decode_html_entities(content.trim());
+                if let Some(valid_url) = parse_allowed_og_image_url(&decoded) {
+                    match priority {
+                        MetaImagePriority::Primary => return Some(valid_url),
+                        MetaImagePriority::Fallback => {
+                            if fallback.is_none() {
+                                fallback = Some(valid_url);
+                            }
+                        }
+                    }
+                }
+            }
+
+            i = tag_end + 1;
+            continue;
+        }
+
+        i += 1;
+    }
+
+    fallback
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MetaImagePriority {
+    Primary,
+    Fallback,
+}
+
+fn starts_with_tag_name(slice: &[u8], name: &[u8]) -> bool {
+    if slice.len() <= name.len() || slice[0] != b'<' {
+        return false;
+    }
+    if !slice[1..1 + name.len()].eq_ignore_ascii_case(name) {
+        return false;
+    }
+    matches!(
+        slice.get(1 + name.len()),
+        Some(b) if b.is_ascii_whitespace() || *b == b'/' || *b == b'>'
+    )
+}
+
+fn skip_raw_text_element(bytes: &[u8], from: usize, tag_name: &[u8]) -> usize {
+    let Some(open_end) = find_tag_end(bytes, from) else {
+        return bytes.len();
+    };
+    let mut pos = open_end + 1;
+    while pos < bytes.len() {
+        let Some(rel_lt) = bytes[pos..].iter().position(|&b| b == b'<') else {
+            return bytes.len();
+        };
+        pos += rel_lt;
+        if pos + 2 + tag_name.len() <= bytes.len()
+            && bytes[pos + 1] == b'/'
+            && bytes[pos + 2..pos + 2 + tag_name.len()].eq_ignore_ascii_case(tag_name)
+        {
+            let after_name = pos + 2 + tag_name.len();
+            if matches!(
+                bytes.get(after_name),
+                Some(b) if b.is_ascii_whitespace() || *b == b'>'
+            ) {
+                if let Some(close_gt) = bytes[after_name..].iter().position(|&b| b == b'>') {
+                    return after_name + close_gt + 1;
+                }
+                return bytes.len();
+            }
+        }
+        pos += 1;
+    }
+    bytes.len()
+}
+
+fn find_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'>' => return Some(i),
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_ascii_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn parse_meta_image_candidate(attrs: &str) -> Option<(MetaImagePriority, &str)> {
+    let bytes = attrs.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    let mut property_val: Option<&str> = None;
+    let mut name_val: Option<&str> = None;
+    let mut content_val: Option<&str> = None;
+
+    while i < len {
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+
+        let name_start = i;
+        while i < len
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+            && bytes[i] != b'>'
+        {
+            i += 1;
+        }
+        let attr_name = &attrs[name_start..i];
+        if attr_name.is_empty() {
+            i += 1;
+            continue;
+        }
+
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+
+        let attr_val = if i < len && bytes[i] == b'=' {
+            i += 1;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= len {
+                ""
+            } else if bytes[i] == b'"' || bytes[i] == b'\'' {
+                let quote = bytes[i];
+                i += 1;
+                let val_start = i;
+                while i < len && bytes[i] != quote {
+                    i += 1;
+                }
+                let val = &attrs[val_start..i];
+                if i < len {
+                    i += 1;
+                }
+                val
+            } else {
+                let val_start = i;
+                while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                let raw = &attrs[val_start..i];
+                if i == len {
+                    raw.trim_end_matches('/')
+                } else {
+                    raw
+                }
+            }
+        } else {
+            ""
+        };
+
+        if attr_name.eq_ignore_ascii_case("property") && property_val.is_none() {
+            property_val = Some(attr_val);
+        } else if attr_name.eq_ignore_ascii_case("name") && name_val.is_none() {
+            name_val = Some(attr_val);
+        } else if attr_name.eq_ignore_ascii_case("content") && content_val.is_none() {
+            content_val = Some(attr_val);
+        }
+    }
+
+    let content = content_val.filter(|c| !c.trim().is_empty())?;
+    let key_priority = |key: &str| -> Option<MetaImagePriority> {
+        let lower = key.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "og:image" | "og:image:secure_url" => Some(MetaImagePriority::Primary),
+            "twitter:image" | "twitter:image:src" => Some(MetaImagePriority::Fallback),
+            _ => None,
+        }
+    };
+
+    let priority = property_val
+        .and_then(key_priority)
+        .or_else(|| name_val.and_then(key_priority))?;
+
+    Some((priority, content))
+}
+
+fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if is_jpeg_bytes(bytes) {
+        Some("image/jpeg")
+    } else if bytes.len() >= 8 && bytes[0..8] == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] {
+        Some("image/png")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        Some("image/gif")
+    } else {
+        None
+    }
+}
+
+/// Safely encodes raw JPEG/PNG/WebP bytes directly as a `data:` URL if within `MAX_COVER_IMAGE_LEN`
+/// and passing `validate_cover_image`. Used as a fallback when `ffmpeg` conversion returns `None`.
+pub fn encode_safe_image_data_url(bytes: &[u8]) -> Option<String> {
+    let prefix = match detect_image_mime(bytes)? {
+        "image/jpeg" => "data:image/jpeg;base64",
+        "image/png" => "data:image/png;base64",
+        "image/webp" => "data:image/webp;base64",
+        _ => return None,
+    };
+
+    let encoded_len = bytes.len().div_ceil(3).saturating_mul(4);
+    if prefix.len().saturating_add(1).saturating_add(encoded_len) > MAX_COVER_IMAGE_LEN {
+        return None;
+    }
+
+    let candidate = format!("{prefix},{}", BASE64_STANDARD.encode(bytes));
+    validate_cover_image(&candidate).ok()
 }

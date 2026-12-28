@@ -23,7 +23,8 @@ use magician_backend::auth::{
 };
 use magician_backend::config::AppConfig;
 use magician_backend::domain::{
-    ExtractedRecipe, Ingredient, Recipe, RecipeFilter, RecipePatch, RecipeStatus, RecipeStep,
+    validate_cover_image, ExtractedRecipe, Ingredient, Recipe, RecipeFilter, RecipePatch,
+    RecipeStatus, RecipeStep, MAX_COVER_IMAGE_LEN,
 };
 use magician_backend::gemini::{
     is_blocked_ip, parse_and_validate_gemini_response, sanitize_cover_timestamp_seconds,
@@ -31,6 +32,7 @@ use magician_backend::gemini::{
     RecipeAiClient, TemporaryMedia, TextExtractionRequest,
 };
 use magician_backend::instagram::{
+    is_direct_media_url, is_instagram_https_permalink, is_instagram_permalink,
     parse_webhook_payload, verify_signature, verify_webhook_token, InstagramMessenger, MediaKind,
     ParsedInstagramEvent, SignatureError,
 };
@@ -40,7 +42,9 @@ use magician_backend::pipeline::{
 use magician_backend::rate_limit::{extract_client_ip, SlidingWindowLimiter};
 use magician_backend::repository::{InMemoryRecipeRepository, RecipeRepository, RepoError};
 use magician_backend::thumbnail::{
-    build_seek_candidates, FfmpegThumbnailExtractor, NoopThumbnailExtractor, ThumbnailExtractor,
+    build_seek_candidates, decode_html_entities, encode_safe_image_data_url, extract_og_image_url,
+    is_allowed_og_image_url, FfmpegThumbnailExtractor, HttpOgImageFetcher, NoopOgImageFetcher,
+    NoopThumbnailExtractor, OgImageFetcher, ThumbnailExtractor,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -4407,4 +4411,861 @@ async fn repository_update_extraction_rejects_invalid_cover_image_and_draft_skip
         err,
         RepoError::Validation(magician_backend::domain::ValidationError::InvalidCoverImage)
     ));
+}
+
+// ---------------------------------------------------------------------------
+// Instagram og:image automatic thumbnail extraction tests
+// ---------------------------------------------------------------------------
+
+enum MockOgResult {
+    Media(TemporaryMedia),
+    Empty,
+    Error(String),
+}
+
+struct MockOgImageFetcher {
+    response: Mutex<MockOgResult>,
+    seen_urls: Mutex<Vec<String>>,
+}
+
+impl MockOgImageFetcher {
+    fn ok(bytes: Vec<u8>, mime_type: &str) -> Self {
+        Self {
+            response: Mutex::new(MockOgResult::Media(TemporaryMedia {
+                bytes,
+                mime_type: mime_type.to_string(),
+            })),
+            seen_urls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn none() -> Self {
+        Self {
+            response: Mutex::new(MockOgResult::Empty),
+            seen_urls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn err(msg: &str) -> Self {
+        Self {
+            response: Mutex::new(MockOgResult::Error(msg.to_string())),
+            seen_urls: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl OgImageFetcher for MockOgImageFetcher {
+    async fn fetch_og_image(&self, source_url: &str) -> Result<Option<TemporaryMedia>, AiError> {
+        self.seen_urls.lock().unwrap().push(source_url.to_string());
+        match &*self.response.lock().unwrap() {
+            MockOgResult::Media(media) => Ok(Some(media.clone())),
+            MockOgResult::Empty => Ok(None),
+            MockOgResult::Error(msg) => Err(AiError::MediaFetch(msg.clone())),
+        }
+    }
+}
+
+#[test]
+fn instagram_permalink_and_og_image_url_ssrf_guards() {
+    // Allowed HTTPS Instagram permalinks.
+    for valid in [
+        "https://instagram.com/p/C9AbCdE/",
+        "https://www.instagram.com/reel/DM_REEL_123/",
+        "https://m.instagram.com/reel/DM_REEL_123/?igsh=abc",
+        "https://instagr.am/p/SHORT123/",
+        "https://www.instagram.com/chef_user/reel/DM_REEL_456/",
+    ] {
+        assert!(is_instagram_permalink(valid), "expected permalink: {valid}");
+        assert!(
+            is_instagram_https_permalink(valid),
+            "expected strict HTTPS permalink: {valid}"
+        );
+    }
+
+    // Disallowed non-HTTPS, credentials, custom port, root/login paths, or spoofed hosts.
+    for blocked in [
+        "http://www.instagram.com/reel/DM_REEL_123/",
+        "https://user:pass@www.instagram.com/reel/DM_REEL_123/",
+        "https://www.instagram.com:8443/reel/DM_REEL_123/",
+        "https://www.instagram.com/",
+        "https://www.instagram.com",
+        "https://www.instagram.com/accounts/login/?next=%2Freel%2Fabc%2F",
+        "https://evil-instagram.com/reel/DM_REEL_123/",
+        "https://www.instagram.com.evil.example/reel/DM_REEL_123/",
+        "https://127.0.0.1/reel/DM_REEL_123/",
+        "https://localhost/reel/DM_REEL_123/",
+        "not-a-url",
+    ] {
+        assert!(
+            !is_instagram_https_permalink(blocked),
+            "expected rejection for: {blocked}"
+        );
+    }
+
+    // Domain boundary enforcement for Meta CDN hosts.
+    assert!(is_direct_media_url(
+        "https://scontent-nrt1-1.cdninstagram.com/v/t51.2885-15/12345_n"
+    ));
+    assert!(is_direct_media_url("https://scontent.xx.fbcdn.net/v/cover"));
+    assert!(!is_direct_media_url(
+        "https://evilcdninstagram.com/v/not-meta"
+    ));
+    assert!(!is_direct_media_url("https://evilfbcdn.net/v/not-meta"));
+
+    // Allowed og:image URLs.
+    for valid_img in [
+        "https://scontent-nrt1-1.cdninstagram.com/v/t51.2885-15/cover_n.jpg?stp=dst-jpg&_nc_cat=101&oh=abc&oe=def",
+        "https://scontent.cdninstagram.com/v/t51.2885-15/cover_without_ext?oh=123",
+        "https://scontent.xx.fbcdn.net/v/t51.2885-15/cover.webp",
+        "https://images.example.com/photos/dish.jpg",
+        "https://images.example.com/photos/dish.png?w=720",
+    ] {
+        assert!(
+            is_allowed_og_image_url(valid_img),
+            "expected allowed og:image URL: {valid_img}"
+        );
+    }
+
+    // Blocked og:image URLs (HTTP, local/private IPs, credentials, non-image, spoofed CDN).
+    for blocked_img in [
+        "http://scontent.cdninstagram.com/v/cover.jpg",
+        "https://user:pass@scontent.cdninstagram.com/v/cover.jpg",
+        "https://127.0.0.1/cover.jpg",
+        "https://169.254.169.254/latest/meta-data/cover.jpg",
+        "https://[::1]/cover.jpg",
+        "https://localhost/cover.jpg",
+        "https://metadata.google.internal/cover.jpg",
+        "https://example.com/not-an-image",
+        "https://example.com/reel.mp4",
+        "https://evilcdninstagram.com/not-an-image",
+        "javascript:alert(1)",
+        "data:image/jpeg;base64,/9j/4AAQ",
+    ] {
+        assert!(
+            !is_allowed_og_image_url(blocked_img),
+            "expected blocked og:image URL: {blocked_img}"
+        );
+    }
+}
+
+#[test]
+fn og_image_html_parser_and_entity_decoder() {
+    // Entity decoding is single-pass and handles named, decimal, and hex entities.
+    assert_eq!(
+        decode_html_entities("a&amp;b&#x26;c&#X26;d&#38;e&quot;f&apos;g&lt;h&gt;"),
+        "a&b&c&d&e\"f'g<h>"
+    );
+    assert_eq!(
+        decode_html_entities("https://scontent.cdninstagram.com/v/a.jpg?x=1&amp;amp;y=2"),
+        "https://scontent.cdninstagram.com/v/a.jpg?x=1&amp;y=2"
+    );
+
+    // Standard property="og:image" content="..." with Instagram signed query params.
+    let standard = r#"<!DOCTYPE html><html><head>
+        <title>極上鶏チャーシュー | Instagram</title>
+        <meta property="og:image" content="https://scontent-nrt1-1.cdninstagram.com/v/t51.2885-15/12345_n.jpg?stp=dst-jpg&amp;_nc_cat=101&amp;oh=AbC_123&amp;oe=67890" />
+    </head></html>"#;
+    assert_eq!(
+        extract_og_image_url(standard).as_deref(),
+        Some("https://scontent-nrt1-1.cdninstagram.com/v/t51.2885-15/12345_n.jpg?stp=dst-jpg&_nc_cat=101&oh=AbC_123&oe=67890")
+    );
+
+    // Reversed attribute order + numeric hex entity + single quotes + multiline.
+    let reversed = r#"<html><head>
+        <META
+            content='https://scontent.cdninstagram.com/v/rev.jpg?a=1&#x26;b=2'
+            property='og:image'
+        >
+    </head></html>"#;
+    assert_eq!(
+        extract_og_image_url(reversed).as_deref(),
+        Some("https://scontent.cdninstagram.com/v/rev.jpg?a=1&b=2")
+    );
+
+    // name="og:image" and unquoted attributes with decimal entity.
+    let name_og = r#"<meta name=og:image content=https://scontent.cdninstagram.com/v/unquoted.jpg?a=1&#38;b=2/>"#;
+    assert_eq!(
+        extract_og_image_url(name_og).as_deref(),
+        Some("https://scontent.cdninstagram.com/v/unquoted.jpg?a=1&b=2")
+    );
+
+    // Fallback to twitter:image when og:image is absent.
+    let twitter_only = r#"<meta name="twitter:image" content="https://scontent.xx.fbcdn.net/v/tw_cover.jpg?k=1&amp;v=2">"#;
+    assert_eq!(
+        extract_og_image_url(twitter_only).as_deref(),
+        Some("https://scontent.xx.fbcdn.net/v/tw_cover.jpg?k=1&v=2")
+    );
+
+    // og:image takes precedence over an earlier twitter:image.
+    let both = r#"<head>
+        <meta name="twitter:image" content="https://scontent.xx.fbcdn.net/v/tw_cover.jpg">
+        <meta property="og:image" content="https://scontent.cdninstagram.com/v/og_cover.jpg">
+    </head>"#;
+    assert_eq!(
+        extract_og_image_url(both).as_deref(),
+        Some("https://scontent.cdninstagram.com/v/og_cover.jpg")
+    );
+
+    // Ignores HTML comments, <script>, <style>, handles '>' inside quotes, and skips unsafe http://.
+    let tricky = r#"<html><head>
+        <!-- <meta property="og:image" content="https://scontent.cdninstagram.com/v/commented.jpg"> -->
+        <script>const html = '<meta property="og:image" content="https://scontent.cdninstagram.com/v/script.jpg">';</script>
+        <style>/* <meta property="og:image" content="https://scontent.cdninstagram.com/v/style.jpg"> */</style>
+        <meta name="description" content="簡単 > 時短レシピ">
+        <meta property="og:image" content="http://scontent.cdninstagram.com/v/insecure.jpg">
+        <meta property="og:image:secure_url" content="https://scontent.cdninstagram.com/v/secure.jpg?ok=1">
+    </head></html>"#;
+    assert_eq!(
+        extract_og_image_url(tricky).as_deref(),
+        Some("https://scontent.cdninstagram.com/v/secure.jpg?ok=1")
+    );
+
+    // Unsafe og:image values return None.
+    let unsafe_only = r#"<meta property="og:image" content="https://127.0.0.1/secret.jpg">"#;
+    assert_eq!(extract_og_image_url(unsafe_only), None);
+}
+
+#[test]
+fn raw_og_image_fallback_encoding_validates_magic_and_size() {
+    let jpeg = b"\xff\xd8\xff\xe0small-jpeg-bytes";
+    let encoded_jpeg = encode_safe_image_data_url(jpeg).expect("valid JPEG should encode");
+    assert!(encoded_jpeg.starts_with("data:image/jpeg;base64,"));
+    assert!(validate_cover_image(&encoded_jpeg).is_ok());
+
+    let png = b"\x89PNG\r\n\x1a\nsmall-png-bytes";
+    let encoded_png = encode_safe_image_data_url(png).expect("valid PNG should encode");
+    assert!(encoded_png.starts_with("data:image/png;base64,"));
+    assert!(validate_cover_image(&encoded_png).is_ok());
+
+    let webp = b"RIFF\x10\x00\x00\x00WEBPsmall-webp";
+    let encoded_webp = encode_safe_image_data_url(webp).expect("valid WebP should encode");
+    assert!(encoded_webp.starts_with("data:image/webp;base64,"));
+    assert!(validate_cover_image(&encoded_webp).is_ok());
+
+    // Rejects non-image payloads (HTML, SVG, empty).
+    assert_eq!(encode_safe_image_data_url(b""), None);
+    assert_eq!(encode_safe_image_data_url(b"<svg onload=alert(1)>"), None);
+    assert_eq!(encode_safe_image_data_url(b"<html>login</html>"), None);
+
+    // Rejects oversized JPEG exceeding MAX_COVER_IMAGE_LEN after base64 encoding.
+    let mut oversized = vec![0xFF, 0xD8, 0xFF, 0xE0];
+    oversized.resize(MAX_COVER_IMAGE_LEN, 0xAA);
+    assert_eq!(encode_safe_image_data_url(&oversized), None);
+}
+
+#[tokio::test]
+async fn http_og_image_fetcher_skips_disallowed_urls_without_network() {
+    let fetcher = HttpOgImageFetcher::new(14 * 1024 * 1024);
+    for disallowed in [
+        "http://www.instagram.com/reel/HTTP_ONLY/",
+        "https://example.com/recipe/123",
+        "https://127.0.0.1/reel/LOOPBACK/",
+        "https://www.instagram.com/",
+        "https://www.instagram.com/accounts/login/",
+    ] {
+        let res = fetcher
+            .fetch_og_image(disallowed)
+            .await
+            .expect("disallowed source URL should cleanly return Ok(None)");
+        assert!(res.is_none(), "expected None for {disallowed}");
+    }
+}
+
+#[tokio::test]
+async fn pipeline_instagram_og_image_stage1_stage2_fallback_preserve_and_best_effort() {
+    let raw_og_jpeg = b"\xff\xd8\xff\xe0instagram-og-cover-raw".to_vec();
+    let normalized_og_jpeg = format!(
+        "data:image/jpeg;base64,{}",
+        BASE64_STANDARD.encode(b"\xff\xd8\xff\xe0ffmpeg-normalized-og-cover")
+    );
+    let expected_raw_fallback = encode_safe_image_data_url(&raw_og_jpeg).unwrap();
+    let user_jpeg = format!(
+        "data:image/jpeg;base64,{}",
+        BASE64_STANDARD.encode(b"\xff\xd8\xff\xe0user-manual-cover")
+    );
+
+    // 1. Stage 1 only (Instagram Reel DM without media_url) -> fetches og:image, normalizes via ThumbnailExtractor, persists cover_image.
+    let repo = Arc::new(InMemoryRecipeRepository::new());
+    let og_fetcher = Arc::new(MockOgImageFetcher::ok(raw_og_jpeg.clone(), "image/jpeg"));
+    let extractor = Arc::new(MockThumbnailExtractor::returning(Some(
+        normalized_og_jpeg.clone(),
+    )));
+    let messenger = Arc::new(RecordingMessenger::default());
+    let pipeline = RecipePipeline::new(
+        repo.clone(),
+        Arc::new(MockAiClient::new(
+            Some(Ok(sample_extracted("リール照り焼きチキン", false))),
+            None,
+        )),
+        Arc::new(MockMediaFetcher::err("unused")),
+        extractor.clone(),
+        messenger.clone(),
+        "https://magician.example.com".to_string(),
+    )
+    .with_og_image_fetcher(og_fetcher.clone());
+
+    let rec1 = repo
+        .create(Recipe::new_processing(
+            "default",
+            "解析中",
+            Some("https://www.instagram.com/reel/REEL_OG_1/".to_string()),
+            None,
+        ))
+        .await
+        .unwrap();
+    pipeline
+        .execute(PipelineJob {
+            recipe_id: rec1.id,
+            owner_id: "default".to_string(),
+            caption: Some("絶品照り焼き".to_string()),
+            source_url: Some("https://www.instagram.com/reel/REEL_OG_1/".to_string()),
+            source_author: Some("@chef".to_string()),
+            media_url: None,
+            inline_media: None,
+            reply_to_instagram_sender: Some("ig-user-1".to_string()),
+        })
+        .await;
+
+    let saved1 = repo.get("default", rec1.id).await.unwrap().unwrap();
+    assert_eq!(saved1.status, RecipeStatus::Ready);
+    assert_eq!(saved1.title, "リール照り焼きチキン");
+    assert_eq!(
+        saved1.cover_image.as_deref(),
+        Some(normalized_og_jpeg.as_str())
+    );
+    assert_eq!(
+        *og_fetcher.seen_urls.lock().unwrap(),
+        vec!["https://www.instagram.com/reel/REEL_OG_1/".to_string()]
+    );
+    assert_eq!(*extractor.seen_hints.lock().unwrap(), vec![None]);
+    assert_eq!(
+        *extractor.seen_mimes.lock().unwrap(),
+        vec!["image/jpeg".to_string()]
+    );
+    assert_eq!(messenger.replies.lock().unwrap().len(), 1);
+
+    // 2. Stage 1 only when ThumbnailExtractor returns None -> falls back to validated raw JPEG data URL.
+    let rec2 = repo
+        .create(Recipe::new_processing("default", "解析中", None, None))
+        .await
+        .unwrap();
+    let pipeline_raw_fallback = RecipePipeline::new(
+        repo.clone(),
+        Arc::new(MockAiClient::new(
+            Some(Ok(sample_extracted("フォールバック保存", false))),
+            None,
+        )),
+        Arc::new(MockMediaFetcher::err("unused")),
+        Arc::new(MockThumbnailExtractor::returning(None)),
+        Arc::new(RecordingMessenger::default()),
+        "https://magician.example.com".to_string(),
+    )
+    .with_og_image_fetcher(Arc::new(MockOgImageFetcher::ok(
+        raw_og_jpeg.clone(),
+        "image/jpeg",
+    )));
+    pipeline_raw_fallback
+        .execute(PipelineJob {
+            recipe_id: rec2.id,
+            owner_id: "default".to_string(),
+            caption: Some("キャプション".to_string()),
+            source_url: Some("https://www.instagram.com/reel/REEL_OG_RAW/".to_string()),
+            source_author: None,
+            media_url: None,
+            inline_media: None,
+            reply_to_instagram_sender: None,
+        })
+        .await;
+
+    let saved2 = repo.get("default", rec2.id).await.unwrap().unwrap();
+    assert_eq!(saved2.status, RecipeStatus::Ready);
+    assert_eq!(
+        saved2.cover_image.as_deref(),
+        Some(expected_raw_fallback.as_str())
+    );
+
+    // 3. Stage 2 thumbnail extraction returns None -> falls back to og:image.
+    let rec3 = repo
+        .create(Recipe::new_processing("default", "解析中", None, None))
+        .await
+        .unwrap();
+    let og_fetcher_s2 = Arc::new(MockOgImageFetcher::ok(raw_og_jpeg.clone(), "image/jpeg"));
+    let pipeline_s2_miss = RecipePipeline::new(
+        repo.clone(),
+        Arc::new(MockAiClient::new(
+            Some(Ok(sample_extracted("下書き", false))),
+            Some(Ok(sample_extracted("Stage2サムネ失敗時OG補完", false))),
+        )),
+        Arc::new(MockMediaFetcher::ok(vec![0, 0, 0, 24], "video/mp4")),
+        Arc::new(MockThumbnailExtractor::returning(None)),
+        Arc::new(RecordingMessenger::default()),
+        "https://magician.example.com".to_string(),
+    )
+    .with_og_image_fetcher(og_fetcher_s2.clone());
+    pipeline_s2_miss
+        .execute(PipelineJob {
+            recipe_id: rec3.id,
+            owner_id: "default".to_string(),
+            caption: Some("動画付き投稿".to_string()),
+            source_url: Some("https://www.instagram.com/reel/REEL_STAGE2_MISS/".to_string()),
+            source_author: None,
+            media_url: Some("https://scontent.cdninstagram.com/v/reel.mp4".to_string()),
+            inline_media: None,
+            reply_to_instagram_sender: None,
+        })
+        .await;
+
+    let saved3 = repo.get("default", rec3.id).await.unwrap().unwrap();
+    assert_eq!(saved3.status, RecipeStatus::Ready);
+    assert_eq!(saved3.title, "Stage2サムネ失敗時OG補完");
+    assert_eq!(
+        saved3.cover_image.as_deref(),
+        Some(expected_raw_fallback.as_str())
+    );
+    assert_eq!(
+        *og_fetcher_s2.seen_urls.lock().unwrap(),
+        vec!["https://www.instagram.com/reel/REEL_STAGE2_MISS/".to_string()]
+    );
+
+    // 4. Existing user-specified cover_image must NEVER be overwritten by og:image.
+    let rec4 = repo
+        .create(
+            Recipe::new_processing("default", "手動写真あり", None, None)
+                .with_cover_image(Some(user_jpeg.clone())),
+        )
+        .await
+        .unwrap();
+    let pipeline_preserve = RecipePipeline::new(
+        repo.clone(),
+        Arc::new(MockAiClient::new(
+            Some(Ok(sample_extracted("手動写真維持", false))),
+            None,
+        )),
+        Arc::new(MockMediaFetcher::err("unused")),
+        Arc::new(MockThumbnailExtractor::returning(Some(
+            normalized_og_jpeg.clone(),
+        ))),
+        Arc::new(RecordingMessenger::default()),
+        "https://magician.example.com".to_string(),
+    )
+    .with_og_image_fetcher(Arc::new(MockOgImageFetcher::ok(
+        raw_og_jpeg.clone(),
+        "image/jpeg",
+    )));
+    pipeline_preserve
+        .execute(PipelineJob {
+            recipe_id: rec4.id,
+            owner_id: "default".to_string(),
+            caption: Some("手動写真あり".to_string()),
+            source_url: Some("https://www.instagram.com/reel/REEL_PRESERVE/".to_string()),
+            source_author: None,
+            media_url: None,
+            inline_media: None,
+            reply_to_instagram_sender: None,
+        })
+        .await;
+
+    let saved4 = repo.get("default", rec4.id).await.unwrap().unwrap();
+    assert_eq!(saved4.status, RecipeStatus::Ready);
+    assert_eq!(saved4.cover_image.as_deref(), Some(user_jpeg.as_str()));
+
+    // 5. Non-Instagram source_url does NOT trigger og:image fetcher.
+    let rec5 = repo
+        .create(Recipe::new_processing("default", "外部サイト", None, None))
+        .await
+        .unwrap();
+    let og_fetcher_unused = Arc::new(MockOgImageFetcher::ok(raw_og_jpeg.clone(), "image/jpeg"));
+    let pipeline_non_ig = RecipePipeline::new(
+        repo.clone(),
+        Arc::new(MockAiClient::new(
+            Some(Ok(sample_extracted("外部ブログのレシピ", false))),
+            None,
+        )),
+        Arc::new(MockMediaFetcher::err("unused")),
+        Arc::new(MockThumbnailExtractor::returning(Some(
+            normalized_og_jpeg.clone(),
+        ))),
+        Arc::new(RecordingMessenger::default()),
+        "https://magician.example.com".to_string(),
+    )
+    .with_og_image_fetcher(og_fetcher_unused.clone());
+    pipeline_non_ig
+        .execute(PipelineJob {
+            recipe_id: rec5.id,
+            owner_id: "default".to_string(),
+            caption: Some("外部ブログ".to_string()),
+            source_url: Some("https://example.com/recipes/curry".to_string()),
+            source_author: None,
+            media_url: None,
+            inline_media: None,
+            reply_to_instagram_sender: None,
+        })
+        .await;
+
+    let saved5 = repo.get("default", rec5.id).await.unwrap().unwrap();
+    assert_eq!(saved5.status, RecipeStatus::Ready);
+    assert_eq!(saved5.cover_image, None);
+    assert!(og_fetcher_unused.seen_urls.lock().unwrap().is_empty());
+
+    // 6. AUTO_COVER_THUMBNAIL=false (NoopThumbnailExtractor + NoopOgImageFetcher) leaves cover_image None.
+    let rec6 = repo
+        .create(Recipe::new_processing(
+            "default",
+            "自動サムネ無効",
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    let pipeline_disabled = RecipePipeline::new(
+        repo.clone(),
+        Arc::new(MockAiClient::new(
+            Some(Ok(sample_extracted("自動サムネ無効", false))),
+            None,
+        )),
+        Arc::new(MockMediaFetcher::err("unused")),
+        Arc::new(NoopThumbnailExtractor),
+        Arc::new(RecordingMessenger::default()),
+        "https://magician.example.com".to_string(),
+    )
+    .with_og_image_fetcher(Arc::new(NoopOgImageFetcher));
+    pipeline_disabled
+        .execute(PipelineJob {
+            recipe_id: rec6.id,
+            owner_id: "default".to_string(),
+            caption: Some("リール".to_string()),
+            source_url: Some("https://www.instagram.com/reel/REEL_DISABLED/".to_string()),
+            source_author: None,
+            media_url: None,
+            inline_media: None,
+            reply_to_instagram_sender: None,
+        })
+        .await;
+    let saved6 = repo.get("default", rec6.id).await.unwrap().unwrap();
+    assert_eq!(saved6.status, RecipeStatus::Ready);
+    assert_eq!(saved6.cover_image, None);
+
+    // 7. Complete best-effort: og:image fetch errors, empty result, or non-image payload NEVER fail Ready transition.
+    for failing_fetcher in [
+        Arc::new(MockOgImageFetcher::err("404 Not Found")) as Arc<dyn OgImageFetcher>,
+        Arc::new(MockOgImageFetcher::none()) as Arc<dyn OgImageFetcher>,
+        Arc::new(MockOgImageFetcher::ok(
+            b"<html>login</html>".to_vec(),
+            "text/html",
+        )) as Arc<dyn OgImageFetcher>,
+    ] {
+        let rec = repo
+            .create(Recipe::new_processing("default", "エラー許容", None, None))
+            .await
+            .unwrap();
+        let p = RecipePipeline::new(
+            repo.clone(),
+            Arc::new(MockAiClient::new(
+                Some(Ok(sample_extracted("OG失敗でもReady", false))),
+                None,
+            )),
+            Arc::new(MockMediaFetcher::err("unused")),
+            Arc::new(MockThumbnailExtractor::returning(None)),
+            Arc::new(RecordingMessenger::default()),
+            "https://magician.example.com".to_string(),
+        )
+        .with_og_image_fetcher(failing_fetcher);
+        p.execute(PipelineJob {
+            recipe_id: rec.id,
+            owner_id: "default".to_string(),
+            caption: Some("非公開リール".to_string()),
+            source_url: Some("https://www.instagram.com/reel/REEL_PRIVATE/".to_string()),
+            source_author: None,
+            media_url: None,
+            inline_media: None,
+            reply_to_instagram_sender: None,
+        })
+        .await;
+
+        let saved = repo.get("default", rec.id).await.unwrap().unwrap();
+        assert_eq!(saved.status, RecipeStatus::Ready);
+        assert_eq!(saved.title, "OG失敗でもReady");
+        assert_eq!(saved.cover_image, None);
+    }
+}
+
+#[tokio::test]
+async fn instagram_dm_reel_permalink_only_webhook_populates_og_image_cover() {
+    let repo = Arc::new(InMemoryRecipeRepository::new());
+    let dispatcher = Arc::new(RecordingDispatcher::default());
+    let secret = "ig-og-webhook-secret";
+    let cfg = AppConfig {
+        instagram_app_secret: Some(secret.to_string()),
+        ..Default::default()
+    };
+    let app = build_router(AppState {
+        repo: repo.clone(),
+        dispatcher: dispatcher.clone(),
+        config: Arc::new(cfg),
+    });
+
+    // Real production DM reel share shape: payload.url is the Instagram permalink (media_url = None).
+    let webhook_body = serde_json::to_vec(&json!({
+        "object": "instagram",
+        "entry": [{
+            "id": "ig-page-1",
+            "messaging": [{
+                "sender": { "id": "user-og-1" },
+                "message": {
+                    "mid": "mid-reel-permalink-only",
+                    "attachments": [{
+                        "type": "ig_reel",
+                        "payload": {
+                            "url": "https://www.instagram.com/reel/REAL_DM_PERMALINK/",
+                            "title": "10分で完成！濃厚明太クリームうどん"
+                        }
+                    }]
+                }
+            }]
+        }]
+    }))
+    .unwrap();
+    let sig = sign_body(secret, &webhook_body);
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/webhook/instagram")
+                .header("content-type", "application/json")
+                .header("x-hub-signature-256", sig)
+                .body(Body::from(webhook_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let job = dispatcher.jobs.lock().unwrap().pop().unwrap();
+    assert_eq!(
+        job.source_url.as_deref(),
+        Some("https://www.instagram.com/reel/REAL_DM_PERMALINK/")
+    );
+    assert_eq!(job.media_url, None);
+
+    let expected_cover = format!(
+        "data:image/jpeg;base64,{}",
+        BASE64_STANDARD.encode(b"\xff\xd8\xff\xe0mentai-udon-og-cover")
+    );
+    let pipeline = RecipePipeline::new(
+        repo.clone(),
+        Arc::new(MockAiClient::new(
+            Some(Ok(sample_extracted("濃厚明太クリームうどん", false))),
+            None,
+        )),
+        Arc::new(MockMediaFetcher::err(
+            "Stage 2 must not run without media_url",
+        )),
+        Arc::new(MockThumbnailExtractor::returning(Some(
+            expected_cover.clone(),
+        ))),
+        Arc::new(RecordingMessenger::default()),
+        "https://magician.example.com".to_string(),
+    )
+    .with_og_image_fetcher(Arc::new(MockOgImageFetcher::ok(
+        b"\xff\xd8\xff\xe0raw-mentai-cover".to_vec(),
+        "image/jpeg",
+    )));
+    pipeline.execute(job).await;
+
+    let list = repo
+        .list("default", &RecipeFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].status, RecipeStatus::Ready);
+    assert_eq!(list[0].title, "濃厚明太クリームうどん");
+    assert_eq!(
+        list[0].cover_image.as_deref(),
+        Some(expected_cover.as_str())
+    );
+}
+
+#[tokio::test]
+async fn og_image_review_regressions_utf8_port443_stage2_priority_and_fallbacks() {
+    // 1. UTF-8 multibyte character straddling byte index 16 after '&' must NEVER panic.
+    let multibyte = "&name=おいしい料理のレシピ";
+    assert_eq!(decode_html_entities(multibyte), multibyte);
+    let multibyte_html = r#"<meta property="og:image" content="https://scontent.cdninstagram.com/v/img.jpg?tag=1&name=おいしい料理&amp;ok=1">"#;
+    let extracted_mb = extract_og_image_url(multibyte_html).expect("must extract without panic");
+    assert!(extracted_mb.contains("&ok=1"));
+
+    // 2. Non-443 HTTPS port on og:image URL must be rejected.
+    assert!(!is_allowed_og_image_url(
+        "https://scontent.cdninstagram.com:8443/v/cover.jpg"
+    ));
+    assert!(!is_allowed_og_image_url(
+        "https://images.example.com:8443/photo.jpg"
+    ));
+
+    let raw_og_jpeg = b"\xff\xd8\xff\xe0og-fallback-jpeg".to_vec();
+    let expected_raw_og = encode_safe_image_data_url(&raw_og_jpeg).unwrap();
+    let stage2_jpeg = format!(
+        "data:image/jpeg;base64,{}",
+        BASE64_STANDARD.encode(b"\xff\xd8\xff\xe0stage2-video-frame")
+    );
+    let user_jpeg = format!(
+        "data:image/jpeg;base64,{}",
+        BASE64_STANDARD.encode(b"\xff\xd8\xff\xe0user-manual-photo")
+    );
+
+    let repo = Arc::new(InMemoryRecipeRepository::new());
+
+    // 3. Stage 2 succeeds with valid thumbnail -> OgImageFetcher must NOT be called.
+    let og_unused = Arc::new(MockOgImageFetcher::ok(raw_og_jpeg.clone(), "image/jpeg"));
+    let p_s2_ok = RecipePipeline::new(
+        repo.clone(),
+        Arc::new(MockAiClient::new(
+            Some(Ok(sample_extracted("下書き", false))),
+            Some(Ok(sample_extracted("Stage2サムネ成功", false))),
+        )),
+        Arc::new(MockMediaFetcher::ok(vec![0, 0, 0, 24], "video/mp4")),
+        Arc::new(MockThumbnailExtractor::returning(Some(stage2_jpeg.clone()))),
+        Arc::new(RecordingMessenger::default()),
+        "https://magician.example.com".to_string(),
+    )
+    .with_og_image_fetcher(og_unused.clone());
+    let r_s2_ok = repo
+        .create(Recipe::new_processing("default", "解析中", None, None))
+        .await
+        .unwrap();
+    p_s2_ok
+        .execute(PipelineJob {
+            recipe_id: r_s2_ok.id,
+            owner_id: "default".to_string(),
+            caption: Some("動画付き".to_string()),
+            source_url: Some("https://www.instagram.com/reel/STAGE2_OK/".to_string()),
+            source_author: None,
+            media_url: Some("https://scontent.cdninstagram.com/v/reel.mp4".to_string()),
+            inline_media: None,
+            reply_to_instagram_sender: None,
+        })
+        .await;
+    let saved_s2_ok = repo.get("default", r_s2_ok.id).await.unwrap().unwrap();
+    assert_eq!(saved_s2_ok.status, RecipeStatus::Ready);
+    assert_eq!(
+        saved_s2_ok.cover_image.as_deref(),
+        Some(stage2_jpeg.as_str())
+    );
+    assert!(og_unused.seen_urls.lock().unwrap().is_empty());
+
+    // 4. Stage 2 fails (e.g. expired media_url) -> preserves Stage 1 draft AND resolves og:image cover.
+    let og_s2_err = Arc::new(MockOgImageFetcher::ok(raw_og_jpeg.clone(), "image/jpeg"));
+    let p_s2_err = RecipePipeline::new(
+        repo.clone(),
+        Arc::new(MockAiClient::new(
+            Some(Ok(sample_extracted("Stage1下書き維持", false))),
+            Some(Err("upstream failed".to_string())),
+        )),
+        Arc::new(MockMediaFetcher::err("403 expired URL")),
+        Arc::new(MockThumbnailExtractor::returning(None)),
+        Arc::new(RecordingMessenger::default()),
+        "https://magician.example.com".to_string(),
+    )
+    .with_og_image_fetcher(og_s2_err.clone());
+    let r_s2_err = repo
+        .create(Recipe::new_processing("default", "解析中", None, None))
+        .await
+        .unwrap();
+    p_s2_err
+        .execute(PipelineJob {
+            recipe_id: r_s2_err.id,
+            owner_id: "default".to_string(),
+            caption: Some("期限切れ動画URL".to_string()),
+            source_url: Some("https://www.instagram.com/reel/STAGE2_ERR/".to_string()),
+            source_author: None,
+            media_url: Some("https://scontent.cdninstagram.com/v/expired.mp4".to_string()),
+            inline_media: None,
+            reply_to_instagram_sender: None,
+        })
+        .await;
+    let saved_s2_err = repo.get("default", r_s2_err.id).await.unwrap().unwrap();
+    assert_eq!(saved_s2_err.status, RecipeStatus::Ready);
+    assert_eq!(saved_s2_err.title, "Stage1下書き維持");
+    assert_eq!(
+        saved_s2_err.cover_image.as_deref(),
+        Some(expected_raw_og.as_str())
+    );
+    assert_eq!(
+        *og_s2_err.seen_urls.lock().unwrap(),
+        vec!["https://www.instagram.com/reel/STAGE2_ERR/".to_string()]
+    );
+
+    // 5. Stage 2 failure fallback still preserves an existing user-specified cover_image.
+    let r_s2_err_user = repo
+        .create(
+            Recipe::new_processing("default", "手動写真あり", None, None)
+                .with_cover_image(Some(user_jpeg.clone())),
+        )
+        .await
+        .unwrap();
+    p_s2_err
+        .execute(PipelineJob {
+            recipe_id: r_s2_err_user.id,
+            owner_id: "default".to_string(),
+            caption: Some("期限切れ動画URL".to_string()),
+            source_url: Some("https://www.instagram.com/reel/STAGE2_ERR_USER/".to_string()),
+            source_author: None,
+            media_url: Some("https://scontent.cdninstagram.com/v/expired.mp4".to_string()),
+            inline_media: None,
+            reply_to_instagram_sender: None,
+        })
+        .await;
+    let saved_s2_err_user = repo
+        .get("default", r_s2_err_user.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved_s2_err_user.status, RecipeStatus::Ready);
+    assert_eq!(
+        saved_s2_err_user.cover_image.as_deref(),
+        Some(user_jpeg.as_str())
+    );
+
+    // 6. Invalid ThumbnailExtractor output in Stage 2 AND in og:image normalization cleanly falls back to safe raw JPEG.
+    let p_invalid_ext = RecipePipeline::new(
+        repo.clone(),
+        Arc::new(MockAiClient::new(
+            Some(Ok(sample_extracted("下書き", false))),
+            Some(Ok(sample_extracted("不正抽出出力フォールバック", false))),
+        )),
+        Arc::new(MockMediaFetcher::ok(vec![0, 0, 0, 24], "video/mp4")),
+        Arc::new(MockThumbnailExtractor::returning(Some(
+            "javascript:alert(1)".to_string(),
+        ))),
+        Arc::new(RecordingMessenger::default()),
+        "https://magician.example.com".to_string(),
+    )
+    .with_og_image_fetcher(Arc::new(MockOgImageFetcher::ok(raw_og_jpeg, "image/jpeg")));
+    let r_invalid_ext = repo
+        .create(Recipe::new_processing("default", "解析中", None, None))
+        .await
+        .unwrap();
+    p_invalid_ext
+        .execute(PipelineJob {
+            recipe_id: r_invalid_ext.id,
+            owner_id: "default".to_string(),
+            caption: Some("動画付き".to_string()),
+            source_url: Some("https://www.instagram.com/reel/INVALID_EXT/".to_string()),
+            source_author: None,
+            media_url: Some("https://scontent.cdninstagram.com/v/reel.mp4".to_string()),
+            inline_media: None,
+            reply_to_instagram_sender: None,
+        })
+        .await;
+    let saved_invalid_ext = repo
+        .get("default", r_invalid_ext.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved_invalid_ext.status, RecipeStatus::Ready);
+    assert_eq!(
+        saved_invalid_ext.cover_image.as_deref(),
+        Some(expected_raw_og.as_str())
+    );
 }

@@ -345,29 +345,66 @@ fn classify_reel_or_post_urls(
     (source_url, media_url, kind)
 }
 
-fn is_instagram_permalink(url_str: &str) -> bool {
+pub fn is_instagram_permalink(url_str: &str) -> bool {
     let Ok(parsed) = Url::parse(url_str) else {
         return false;
     };
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    let host = host.to_ascii_lowercase();
-    host == "instagram.com"
-        || host == "www.instagram.com"
-        || host == "m.instagram.com"
-        || host == "instagr.am"
+    is_instagram_host(parsed.host_str())
 }
 
-fn is_direct_media_url(url_str: &str) -> bool {
+/// Checks whether a URL is a strict `https://` Instagram permalink eligible for `og:image` HTML fetching.
+pub fn is_instagram_https_permalink(url_str: &str) -> bool {
     let Ok(parsed) = Url::parse(url_str) else {
         return false;
     };
-    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
-    if host.ends_with("cdninstagram.com")
-        || host.ends_with("fbcdn.net")
-        || host.ends_with("fbsbx.com")
-    {
+    if !is_allowed_instagram_html_url(&parsed) {
+        return false;
+    }
+    let path = parsed.path();
+    if path.len() <= 1 {
+        return false;
+    }
+    let lower_path = path.to_ascii_lowercase();
+    !(lower_path == "/accounts/login" || lower_path.starts_with("/accounts/login/"))
+}
+
+/// Checks whether a parsed URL is an allowed `https://` Instagram host (used for initial fetch and redirect hops).
+pub(crate) fn is_allowed_instagram_html_url(parsed: &Url) -> bool {
+    parsed.scheme() == "https"
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.port_or_known_default() == Some(443)
+        && is_instagram_host(parsed.host_str())
+}
+
+fn is_instagram_host(host: Option<&str>) -> bool {
+    let Some(host) = host else {
+        return false;
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "instagram.com" | "www.instagram.com" | "m.instagram.com" | "instagr.am"
+    )
+}
+
+pub(crate) fn is_meta_media_cdn_host(host: &str) -> bool {
+    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    ["cdninstagram.com", "fbcdn.net", "fbsbx.com"]
+        .iter()
+        .any(|suffix| {
+            normalized == *suffix
+                || normalized
+                    .strip_suffix(suffix)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+        })
+}
+
+pub fn is_direct_media_url(url_str: &str) -> bool {
+    let Ok(parsed) = Url::parse(url_str) else {
+        return false;
+    };
+    let host = parsed.host_str().unwrap_or_default();
+    if is_meta_media_cdn_host(host) {
         return true;
     }
     let path = parsed.path().to_ascii_lowercase();

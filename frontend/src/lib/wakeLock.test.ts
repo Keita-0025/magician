@@ -226,4 +226,105 @@ describe('createWakeLockManager', () => {
     expect(manager.isActive()).toBe(true);
     await manager.destroy();
   });
+
+  it('defers acquisition when mounted hidden with retryOnVisibility and acquires once visible', async () => {
+    const { doc, request, sentinels, visibilityListeners } = createMockEnv();
+    doc.setVisibility('hidden');
+
+    const manager = createWakeLockManager({ wakeLock: { request }, doc });
+    expect(await manager.enable({ retryOnVisibility: true })).toBe(false);
+    expect(request).not.toHaveBeenCalled();
+    expect(manager.isDesired()).toBe(true);
+    expect(manager.isActive()).toBe(false);
+    expect(visibilityListeners.size).toBe(1);
+
+    doc.setVisibility('visible');
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(manager.isActive()).toBe(true);
+
+    await manager.destroy();
+    expect(sentinels[0].releaseSpy).toHaveBeenCalledTimes(1);
+    expect(visibilityListeners.size).toBe(0);
+    expect(manager.isActive()).toBe(false);
+  });
+
+  it('stays silent on initial rejection with retryOnVisibility and retries when returning visible', async () => {
+    const { doc, visibilityListeners } = createMockEnv();
+    const releaseSpy = vi.fn(async () => {});
+    let shouldFail = true;
+    const request = vi.fn(async () => {
+      if (shouldFail) {
+        throw new Error('Low battery mode');
+      }
+      return {
+        released: false,
+        release: releaseSpy,
+      } satisfies WakeLockSentinelLike;
+    });
+
+    const manager = createWakeLockManager({ wakeLock: { request }, doc });
+    expect(await manager.enable({ retryOnVisibility: true })).toBe(false);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(manager.isActive()).toBe(false);
+    expect(manager.isDesired()).toBe(true);
+    expect(visibilityListeners.size).toBe(1);
+
+    shouldFail = false;
+    doc.setVisibility('hidden');
+    doc.setVisibility('visible');
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(manager.isActive()).toBe(true);
+
+    await manager.destroy();
+    expect(releaseSpy).toHaveBeenCalledTimes(1);
+    expect(visibilityListeners.size).toBe(0);
+  });
+
+  it('silently ignores retryOnVisibility in unsupported environments', async () => {
+    const manager = createWakeLockManager({});
+    expect(await manager.enable({ retryOnVisibility: true })).toBe(false);
+    expect(manager.isDesired()).toBe(false);
+    expect(manager.isActive()).toBe(false);
+    await expect(manager.destroy()).resolves.toBeUndefined();
+  });
+
+  it('releases late sentinel and ignores later visibilitychange when destroyed during retryOnVisibility', async () => {
+    const { doc, visibilityListeners } = createMockEnv();
+    let resolvePending!: (s: WakeLockSentinelLike) => void;
+    const releaseSpy = vi.fn(async () => {});
+    const lateSentinel: WakeLockSentinelLike = {
+      released: false,
+      release: releaseSpy,
+    };
+    const request = vi.fn(
+      () =>
+        new Promise<WakeLockSentinelLike>((resolve) => {
+          resolvePending = resolve;
+        }),
+    );
+
+    const manager = createWakeLockManager({ wakeLock: { request }, doc });
+    const enablePromise = manager.enable({ retryOnVisibility: true });
+    expect(request).toHaveBeenCalledTimes(1);
+
+    await manager.destroy();
+    expect(manager.isDesired()).toBe(false);
+    expect(visibilityListeners.size).toBe(0);
+
+    resolvePending(lateSentinel);
+    expect(await enablePromise).toBe(false);
+    expect(releaseSpy).toHaveBeenCalledTimes(1);
+    expect(manager.isActive()).toBe(false);
+
+    doc.setVisibility('hidden');
+    doc.setVisibility('visible');
+    await Promise.resolve();
+    expect(request).toHaveBeenCalledTimes(1);
+  });
 });
