@@ -20,11 +20,15 @@ export interface WakeLockEnv {
   doc?: DocumentVisibilityLike;
 }
 
+export interface WakeLockEnableOptions {
+  retryOnVisibility?: boolean;
+}
+
 export interface WakeLockController {
   readonly supported: boolean;
   isActive(): boolean;
   isDesired(): boolean;
-  enable(): Promise<boolean>;
+  enable(options?: WakeLockEnableOptions): Promise<boolean>;
   disable(): Promise<void>;
   toggle(): Promise<boolean>;
   subscribe(listener: (active: boolean) => void): () => void;
@@ -155,7 +159,8 @@ export function createWakeLockManager(customEnv?: WakeLockEnv): WakeLockControll
     notify(false);
   }
 
-  async function enable(): Promise<boolean> {
+  async function enable(options?: WakeLockEnableOptions): Promise<boolean> {
+    const retryOnVisibility = Boolean(options?.retryOnVisibility);
     if (!supported) {
       desired = false;
       removeVisibilityListener();
@@ -164,8 +169,12 @@ export function createWakeLockManager(customEnv?: WakeLockEnv): WakeLockControll
     }
     desired = true;
     ensureVisibilityListener();
+    if (retryOnVisibility && env.doc && env.doc.visibilityState !== 'visible') {
+      notify(false);
+      return false;
+    }
     const ok = await acquire();
-    if (!ok) {
+    if (!ok && !retryOnVisibility) {
       desired = false;
       removeVisibilityListener();
       notify(false);

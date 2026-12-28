@@ -200,6 +200,16 @@ fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
         || (seg0 == 0x0064 && seg1 == 0xff9b && seg2 == 0x0001)
 }
 
+/// Checks whether a domain name refers to a local or internal hostname.
+pub(crate) fn is_blocked_hostname(domain: &str) -> bool {
+    let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+    lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower == "metadata.google.internal"
+}
+
 /// Validates that a media URL uses HTTPS, does not target local/internal hostnames,
 /// and resolves exclusively to public IP addresses. Returns the parsed URL and all
 /// validated socket addresses for DNS pinning.
@@ -240,13 +250,7 @@ pub async fn validate_media_url(raw_url: &str) -> Result<(Url, Vec<SocketAddr>),
             vec![SocketAddr::new(IpAddr::V6(v6), port)]
         }
         Host::Domain(domain) => {
-            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
-            if lower == "localhost"
-                || lower.ends_with(".localhost")
-                || lower.ends_with(".local")
-                || lower.ends_with(".internal")
-                || lower == "metadata.google.internal"
-            {
+            if is_blocked_hostname(domain) {
                 return Err(AiError::SsrfBlocked(format!(
                     "blocked local/internal hostname: {domain}"
                 )));
@@ -278,95 +282,161 @@ pub async fn validate_media_url(raw_url: &str) -> Result<(Url, Vec<SocketAddr>),
     Ok((parsed, resolved_addrs))
 }
 
+pub(crate) struct FetchedPayload {
+    pub bytes: Vec<u8>,
+    pub content_type: Option<String>,
+    pub final_url: Url,
+}
+
+/// Fetches an HTTPS resource in memory with per-hop DNS pinning, private-IP blocking,
+/// redirect validation, optional custom hop policy, optional User-Agent, and strict size/timeout caps.
+pub(crate) async fn fetch_https_pinned<F>(
+    url: &str,
+    max_bytes: usize,
+    timeout: Duration,
+    connect_timeout: Duration,
+    user_agent: Option<&str>,
+    validate_hop: F,
+) -> Result<FetchedPayload, AiError>
+where
+    F: Fn(&Url) -> Result<(), AiError>,
+{
+    let initial_parsed =
+        Url::parse(url).map_err(|e| AiError::SsrfBlocked(format!("invalid URL: {e}")))?;
+    validate_hop(&initial_parsed)?;
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let remaining_or_timeout = || -> Result<Duration, AiError> {
+        deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| AiError::MediaFetch("request timed out".to_string()))
+    };
+
+    let (mut current_url, mut resolved_addrs) =
+        tokio::time::timeout(remaining_or_timeout()?, validate_media_url(url))
+            .await
+            .map_err(|_| AiError::MediaFetch("DNS lookup timed out".to_string()))??;
+
+    for hop in 0..=MAX_REDIRECT_HOPS {
+        let remaining = remaining_or_timeout()?;
+        let mut builder = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .no_proxy()
+            .timeout(remaining)
+            .connect_timeout(connect_timeout.min(remaining));
+
+        if let Some(Host::Domain(domain)) = current_url.host() {
+            builder = builder.resolve_to_addrs(domain, &resolved_addrs);
+        }
+
+        let hop_client = builder.build().map_err(|e| {
+            AiError::Config(format!("failed to build pinned media HTTP client: {e}"))
+        })?;
+
+        let mut req = hop_client.get(current_url.clone());
+        if let Some(ua) = user_agent {
+            req = req.header(reqwest::header::USER_AGENT, ua);
+        }
+
+        let mut response = req
+            .send()
+            .await
+            .map_err(|e| AiError::MediaFetch(format!("request failed: {e}")))?;
+
+        if response.status().is_redirection() {
+            if hop == MAX_REDIRECT_HOPS {
+                return Err(AiError::MediaFetch("too many redirects".to_string()));
+            }
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    AiError::MediaFetch("redirect missing Location header".to_string())
+                })?;
+            let next = current_url
+                .join(location)
+                .map_err(|e| AiError::SsrfBlocked(format!("invalid redirect URL: {e}")))?;
+            validate_hop(&next)?;
+            let (next_url, next_addrs) =
+                tokio::time::timeout(remaining_or_timeout()?, validate_media_url(next.as_str()))
+                    .await
+                    .map_err(|_| AiError::MediaFetch("DNS lookup timed out".to_string()))??;
+            current_url = next_url;
+            resolved_addrs = next_addrs;
+            continue;
+        }
+
+        if !response.status().is_success() {
+            return Err(AiError::MediaFetch(format!(
+                "media server returned HTTP {}",
+                response.status()
+            )));
+        }
+
+        if let Some(content_len) = response.content_length() {
+            if content_len > max_bytes as u64 {
+                return Err(AiError::PayloadTooLarge(max_bytes));
+            }
+        }
+
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|ct| ct.split(';').next())
+            .map(str::trim)
+            .filter(|ct| !ct.is_empty())
+            .map(ToOwned::to_owned);
+
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| AiError::MediaFetch(format!("failed reading media stream: {e}")))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(AiError::PayloadTooLarge(max_bytes));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+
+        if bytes.is_empty() {
+            return Err(AiError::MediaFetch("media payload was empty".to_string()));
+        }
+
+        return Ok(FetchedPayload {
+            bytes,
+            content_type,
+            final_url: current_url,
+        });
+    }
+
+    Err(AiError::MediaFetch("too many redirects".to_string()))
+}
+
 #[async_trait]
 impl MediaFetcher for HttpMediaFetcher {
     async fn fetch_temporary(&self, url: &str) -> Result<TemporaryMedia, AiError> {
-        let (mut current_url, mut resolved_addrs) = validate_media_url(url).await?;
+        let fetched = fetch_https_pinned(
+            url,
+            self.max_bytes,
+            Duration::from_secs(30),
+            Duration::from_secs(10),
+            None,
+            |_| Ok(()),
+        )
+        .await?;
 
-        for hop in 0..=MAX_REDIRECT_HOPS {
-            let mut builder = reqwest::Client::builder()
-                .redirect(Policy::none())
-                .no_proxy()
-                .timeout(Duration::from_secs(30))
-                .connect_timeout(Duration::from_secs(10));
+        let mime_type = fetched
+            .content_type
+            .unwrap_or_else(|| guess_mime_from_url(&fetched.final_url));
 
-            if let Some(Host::Domain(domain)) = current_url.host() {
-                builder = builder.resolve_to_addrs(domain, &resolved_addrs);
-            }
-
-            let hop_client = builder.build().map_err(|e| {
-                AiError::Config(format!("failed to build pinned media HTTP client: {e}"))
-            })?;
-
-            let mut response = hop_client
-                .get(current_url.clone())
-                .send()
-                .await
-                .map_err(|e| AiError::MediaFetch(format!("request failed: {e}")))?;
-
-            if response.status().is_redirection() {
-                if hop == MAX_REDIRECT_HOPS {
-                    return Err(AiError::MediaFetch("too many redirects".to_string()));
-                }
-                let location = response
-                    .headers()
-                    .get(reqwest::header::LOCATION)
-                    .and_then(|v| v.to_str().ok())
-                    .ok_or_else(|| {
-                        AiError::MediaFetch("redirect missing Location header".to_string())
-                    })?;
-                let next = current_url
-                    .join(location)
-                    .map_err(|e| AiError::SsrfBlocked(format!("invalid redirect URL: {e}")))?;
-                let (next_url, next_addrs) = validate_media_url(next.as_str()).await?;
-                current_url = next_url;
-                resolved_addrs = next_addrs;
-                continue;
-            }
-
-            if !response.status().is_success() {
-                return Err(AiError::MediaFetch(format!(
-                    "media server returned HTTP {}",
-                    response.status()
-                )));
-            }
-
-            if let Some(content_len) = response.content_length() {
-                if content_len as usize > self.max_bytes {
-                    return Err(AiError::PayloadTooLarge(self.max_bytes));
-                }
-            }
-
-            let mime_type = response
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|ct| ct.split(';').next())
-                .map(str::trim)
-                .filter(|ct| !ct.is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| guess_mime_from_url(&current_url));
-
-            let mut bytes = Vec::new();
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|e| AiError::MediaFetch(format!("failed reading media stream: {e}")))?
-            {
-                if bytes.len().saturating_add(chunk.len()) > self.max_bytes {
-                    return Err(AiError::PayloadTooLarge(self.max_bytes));
-                }
-                bytes.extend_from_slice(&chunk);
-            }
-
-            if bytes.is_empty() {
-                return Err(AiError::MediaFetch("media payload was empty".to_string()));
-            }
-
-            return Ok(TemporaryMedia { bytes, mime_type });
-        }
-
-        Err(AiError::MediaFetch("too many redirects".to_string()))
+        Ok(TemporaryMedia {
+            bytes: fetched.bytes,
+            mime_type,
+        })
     }
 }
 
