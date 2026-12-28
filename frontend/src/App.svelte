@@ -2,10 +2,48 @@
   import { onDestroy, onMount } from 'svelte';
   import IngestModal from './components/IngestModal.svelte';
   import RecipeDetail from './components/RecipeDetail.svelte';
+  import RecipeEditor from './components/RecipeEditor.svelte';
   import RecipeList from './components/RecipeList.svelte';
   import { recipeStore } from './lib/store.svelte';
+  import type { UpdateRecipeRequest } from './lib/types';
 
   let ingestOpen = $state(false);
+  let editingRecipeId = $state<string | null>(null);
+
+  const isEditing = $derived(
+    editingRecipeId !== null && editingRecipeId === recipeStore.selectedRecipe?.id,
+  );
+
+  $effect(() => {
+    if (editingRecipeId !== null && recipeStore.selectedRecipeId !== editingRecipeId) {
+      editingRecipeId = null;
+    }
+  });
+
+  function startEditing(recipeId: string): void {
+    editingRecipeId = recipeId;
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0 });
+    }
+  }
+
+  function stopEditing(): void {
+    editingRecipeId = null;
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0 });
+    }
+  }
+
+  async function handleSaveRecipe(
+    id: string,
+    patch: UpdateRecipeRequest,
+  ): Promise<boolean> {
+    const ok = await recipeStore.updateRecipe(id, patch);
+    if (ok) {
+      stopEditing();
+    }
+    return ok;
+  }
 
   onMount(() => {
     void recipeStore.init();
@@ -19,19 +57,33 @@
 <div class="app-shell">
   {#if recipeStore.selectedRecipeId}
     {#if recipeStore.selectedRecipe}
-      <RecipeDetail
-        recipe={recipeStore.selectedRecipe}
-        checklist={recipeStore.checklist}
-        onBack={() => recipeStore.navigateToList()}
-        onToggleFavorite={(id) => void recipeStore.toggleFavorite(id)}
-        onSaveMemo={(id, memo) => recipeStore.saveMemo(id, memo)}
-        onDelete={(id) => recipeStore.removeRecipe(id)}
-        onToggleIngredient={(id, idx) => void recipeStore.toggleIngredientCheck(id, idx)}
-        onResetIngredients={(id) => void recipeStore.resetIngredientChecks(id)}
-        onToggleStep={(id, order) => void recipeStore.toggleStepComplete(id, order)}
-        onResetSteps={(id) => void recipeStore.resetStepCompletes(id)}
-        onNotify={(msg) => recipeStore.showToast(msg)}
-      />
+      {#if isEditing}
+        <RecipeEditor
+          recipe={recipeStore.selectedRecipe}
+          onCancel={stopEditing}
+          onSave={handleSaveRecipe}
+          onNotify={(msg) => recipeStore.showToast(msg)}
+        />
+      {:else}
+        <RecipeDetail
+          recipe={recipeStore.selectedRecipe}
+          checklist={recipeStore.checklist}
+          onBack={() => recipeStore.navigateToList()}
+          onEdit={() => {
+            if (recipeStore.selectedRecipe) {
+              startEditing(recipeStore.selectedRecipe.id);
+            }
+          }}
+          onToggleFavorite={(id) => void recipeStore.toggleFavorite(id)}
+          onSaveMemo={(id, memo) => recipeStore.saveMemo(id, memo)}
+          onDelete={(id) => recipeStore.removeRecipe(id)}
+          onToggleIngredient={(id, idx) => void recipeStore.toggleIngredientCheck(id, idx)}
+          onResetIngredients={(id) => void recipeStore.resetIngredientChecks(id)}
+          onToggleStep={(id, order) => void recipeStore.toggleStepComplete(id, order)}
+          onResetSteps={(id) => void recipeStore.resetStepCompletes(id)}
+          onNotify={(msg) => recipeStore.showToast(msg)}
+        />
+      {/if}
     {:else if !recipeStore.booted || recipeStore.loadingDetail || recipeStore.syncState === 'idle' || recipeStore.syncState === 'syncing'}
       <div class="detail-fallback">
         <p>レシピを読み込んでいます...</p>
