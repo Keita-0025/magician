@@ -37,7 +37,7 @@ services:
       # Use "-" (not ":-") so explicit INSTAGRAM_OWNER_ID="" enables per-sender ig:<sender_id> isolation.
       INSTAGRAM_OWNER_ID: "${INSTAGRAM_OWNER_ID-default}"
       GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
-      GEMINI_MODEL: "${GEMINI_MODEL:-gemini-2.5-flash}"
+      GEMINI_MODEL: "${GEMINI_MODEL:-gemini-3.5-flash-lite}"
       MEDIA_MAX_BYTES: "${MEDIA_MAX_BYTES:-14680064}"
       INSTAGRAM_VERIFY_TOKEN: "${INSTAGRAM_VERIFY_TOKEN:-change-me-verify-token}"
       INSTAGRAM_APP_SECRET: "${INSTAGRAM_APP_SECRET:-change-me-app-secret}"

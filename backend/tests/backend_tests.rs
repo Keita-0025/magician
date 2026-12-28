@@ -17,12 +17,16 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use magician_backend::api::{build_router, AppState};
+use magician_backend::auth::{
+    issue_session_token, sign_session_token_with_nonce, verify_bearer_credentials,
+    verify_session_token, SESSION_TTL_SECS,
+};
 use magician_backend::config::AppConfig;
 use magician_backend::domain::{
     ExtractedRecipe, Ingredient, Recipe, RecipeFilter, RecipePatch, RecipeStatus, RecipeStep,
 };
 use magician_backend::gemini::{
-    is_blocked_ip, parse_and_validate_gemini_response, validate_media_url, AiError,
+    is_blocked_ip, parse_and_validate_gemini_response, validate_media_url, AiError, GeminiClient,
     MediaEnrichmentRequest, MediaFetcher, RecipeAiClient, TemporaryMedia, TextExtractionRequest,
 };
 use magician_backend::instagram::{
@@ -32,6 +36,7 @@ use magician_backend::instagram::{
 use magician_backend::pipeline::{
     DispatchError, InProcessDispatcher, JobDispatcher, PipelineJob, RecipePipeline,
 };
+use magician_backend::rate_limit::{extract_client_ip, SlidingWindowLimiter};
 use magician_backend::repository::{InMemoryRecipeRepository, RecipeRepository, RepoError};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -1346,10 +1351,15 @@ async fn pipeline_marks_failed_when_no_stage_succeeds() {
 
     let failed = repo.get("default", recipe.id).await.unwrap().unwrap();
     assert_eq!(failed.status, RecipeStatus::Failed);
-    assert!(failed
-        .error_message
-        .as_deref()
-        .is_some_and(|m| m.contains("Stage 1 failed") && m.contains("Stage 2 failed")));
+    let err_msg = failed.error_message.as_deref().unwrap_or("");
+    assert!(
+        err_msg.contains("AIによるレシピ解析に失敗しました"),
+        "expected safe Japanese failure message, got: {err_msg}"
+    );
+    assert!(
+        !err_msg.contains("Stage 1 error") && !err_msg.contains("Stage 2 error"),
+        "raw internal errors must not leak into recipe.error_message: {err_msg}"
+    );
     assert!(messenger.replies.lock().unwrap().is_empty());
 }
 
@@ -2845,5 +2855,703 @@ async fn patch_rejects_extracted_fields_while_processing_or_enriching_with_confl
         assert_eq!(resp.status(), StatusCode::OK);
         let body = read_json(resp).await;
         assert_eq!(body["title"], "編集後タイトル");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Issue #6: Passcode login, signed session tokens, rate limiting, error sanitization
+// ---------------------------------------------------------------------------
+
+#[test]
+fn session_token_signing_verification_expiry_and_rotation_invalidation() {
+    let secret_v1 = "owner-passcode-v1";
+    let secret_v2 = "owner-passcode-v2";
+    let now = chrono::DateTime::parse_from_rfc3339("2026-12-28T12:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+
+    let issued = issue_session_token(secret_v1, now).expect("session token should be issued");
+    let parts: Vec<&str> = issued.token.split('.').collect();
+    assert_eq!(parts.len(), 4);
+    assert_eq!(parts[0], "v1");
+    assert_eq!(
+        parts[1].parse::<i64>().unwrap(),
+        now.timestamp() + SESSION_TTL_SECS
+    );
+    assert_eq!(parts[2].len(), 32);
+    assert_eq!(parts[3].len(), 64);
+    assert_eq!(
+        issued.expires_at.timestamp(),
+        now.timestamp() + SESSION_TTL_SECS
+    );
+
+    // Valid before expiration.
+    assert!(verify_session_token(
+        secret_v1,
+        &issued.token,
+        now.timestamp()
+    ));
+    assert!(verify_session_token(
+        secret_v1,
+        &issued.token,
+        issued.expires_at.timestamp() - 1
+    ));
+
+    // Rejected at and after expiration.
+    assert!(!verify_session_token(
+        secret_v1,
+        &issued.token,
+        issued.expires_at.timestamp()
+    ));
+    assert!(!verify_session_token(
+        secret_v1,
+        &issued.token,
+        issued.expires_at.timestamp() + 60
+    ));
+
+    // Rotating API_AUTH_TOKEN immediately invalidates previously issued tokens.
+    assert!(!verify_session_token(
+        secret_v2,
+        &issued.token,
+        now.timestamp()
+    ));
+    assert!(!verify_bearer_credentials(
+        secret_v2,
+        &issued.token,
+        now.timestamp()
+    ));
+
+    // Direct API_AUTH_TOKEN remains accepted alongside signed session tokens.
+    assert!(verify_bearer_credentials(
+        secret_v1,
+        &issued.token,
+        now.timestamp()
+    ));
+    assert!(verify_bearer_credentials(
+        secret_v1,
+        secret_v1,
+        now.timestamp()
+    ));
+    assert!(!verify_bearer_credentials(
+        secret_v1,
+        "wrong-passcode",
+        now.timestamp()
+    ));
+
+    // Tampered version, exp, nonce, or signature must fail.
+    let tampered_version = format!("v2.{}.{}.{}", parts[1], parts[2], parts[3]);
+    let tampered_exp = format!(
+        "v1.{}.{}.{}",
+        now.timestamp() + 999_999_999,
+        parts[2],
+        parts[3]
+    );
+    let tampered_nonce = format!("v1.{}.{:0>32}.{}", parts[1], "0", parts[3]);
+    let mut bad_sig = parts[3].to_string();
+    let flip = if bad_sig.starts_with('a') { 'b' } else { 'a' };
+    bad_sig.replace_range(0..1, &flip.to_string());
+    let tampered_sig = format!("v1.{}.{}.{}", parts[1], parts[2], bad_sig);
+
+    for bad in [
+        tampered_version,
+        tampered_exp,
+        tampered_nonce,
+        tampered_sig,
+        "v1.notanumber.0123456789abcdef0123456789abcdef.00".to_string(),
+        format!("{}.extra", issued.token),
+    ] {
+        assert!(
+            !verify_session_token(secret_v1, &bad, now.timestamp()),
+            "expected invalid token to be rejected: {bad}"
+        );
+    }
+
+    // Deterministic signing helper validates exp & nonce boundaries.
+    let deterministic = sign_session_token_with_nonce(
+        secret_v1,
+        now.timestamp() + 3600,
+        "0123456789abcdef0123456789abcdef",
+    )
+    .unwrap();
+    assert!(verify_session_token(
+        secret_v1,
+        &deterministic,
+        now.timestamp()
+    ));
+    assert!(sign_session_token_with_nonce("", 100, "0123456789abcdef0123456789abcdef").is_none());
+    assert!(sign_session_token_with_nonce(secret_v1, 100, "short").is_none());
+}
+
+#[test]
+fn rate_limiter_bounds_tracked_keys_and_extracts_client_ip() {
+    let limiter = SlidingWindowLimiter::with_capacity(Duration::from_secs(60), 2, 3);
+    let t0 = std::time::Instant::now();
+
+    for i in 0..10 {
+        let key = format!("198.51.100.{i}");
+        assert!(limiter
+            .check_and_record(&key, t0 + Duration::from_millis(i as u64))
+            .is_ok());
+        assert!(limiter.tracked_keys() <= 3);
+    }
+
+    // X-Forwarded-For extraction ignores non-IP spoofing and picks rightmost public IP.
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        "x-forwarded-for",
+        " 203.0.113.42, 10.0.0.1, 169.254.1.1 ".parse().unwrap(),
+    );
+    assert_eq!(
+        extract_client_ip(&headers, Some(IpAddr::V4(Ipv4Addr::LOCALHOST))),
+        "203.0.113.42"
+    );
+
+    // Attacker spoofing leftmost public IP cannot bypass Cloud Run rightmost GFE IP.
+    let mut spoofed_headers = axum::http::HeaderMap::new();
+    spoofed_headers.insert("x-forwarded-for", "1.1.1.1, 203.0.113.99".parse().unwrap());
+    assert_eq!(extract_client_ip(&spoofed_headers, None), "203.0.113.99");
+
+    // Arbitrary non-IP header values are ignored and fall back to ConnectInfo / "unknown".
+    let mut garbage_headers = axum::http::HeaderMap::new();
+    garbage_headers.insert("x-forwarded-for", "spoof-bucket-123".parse().unwrap());
+    assert_eq!(
+        extract_client_ip(
+            &garbage_headers,
+            Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)))
+        ),
+        "192.0.2.7"
+    );
+    assert_eq!(extract_client_ip(&garbage_headers, None), "unknown");
+
+    let mut ipv6_headers = axum::http::HeaderMap::new();
+    ipv6_headers.insert("x-forwarded-for", "2001:db8::1, 10.0.0.2".parse().unwrap());
+    assert_eq!(extract_client_ip(&ipv6_headers, None), "2001:db8::1");
+
+    let empty = axum::http::HeaderMap::new();
+    assert_eq!(
+        extract_client_ip(&empty, Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)))),
+        "192.0.2.7"
+    );
+    assert_eq!(extract_client_ip(&empty, None), "unknown");
+}
+
+#[tokio::test]
+async fn auth_endpoints_when_api_auth_token_unset() {
+    let (app, _, _) = make_test_app();
+
+    let status_resp = app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    assert_eq!(
+        read_json(status_resp).await,
+        json!({ "auth_required": false, "authenticated": true })
+    );
+
+    let login_resp = app
+        .oneshot(
+            Request::post("/api/auth/login")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "passcode": "" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), StatusCode::OK);
+    assert_eq!(
+        read_json(login_resp).await,
+        json!({
+            "auth_required": false,
+            "token": null,
+            "expires_at": null
+        })
+    );
+}
+
+#[tokio::test]
+async fn auth_login_status_session_rotation_and_bruteforce_lockout() {
+    let repo = Arc::new(InMemoryRecipeRepository::new());
+    let dispatcher = Arc::new(RecordingDispatcher::default());
+
+    let app_v1 = build_router(AppState {
+        repo: repo.clone(),
+        dispatcher: dispatcher.clone(),
+        config: Arc::new(AppConfig {
+            api_auth_token: Some("cozy-kitchen-passcode".to_string()),
+            ..AppConfig::default()
+        }),
+    });
+
+    // 1. Unauthenticated /api/auth/status reports auth_required=true, authenticated=false.
+    let resp = app_v1
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        read_json(resp).await,
+        json!({ "auth_required": true, "authenticated": false })
+    );
+
+    // 2. Wrong passcode returns 401 {"error": "invalid passcode"}.
+    let bad_resp = app_v1
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/login")
+                .header("content-type", "application/json")
+                .header("x-forwarded-for", "203.0.113.10")
+                .body(Body::from(json!({ "passcode": "wrong-1" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        read_json(bad_resp).await,
+        json!({ "error": "invalid passcode" })
+    );
+
+    // 3. Valid passcode succeeds, clears failure history, and issues signed session token.
+    let ok_resp = app_v1
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/login")
+                .header("content-type", "application/json")
+                .header("x-forwarded-for", "203.0.113.10")
+                .body(Body::from(
+                    json!({ "passcode": "cozy-kitchen-passcode" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let login_body = read_json(ok_resp).await;
+    assert_eq!(login_body["auth_required"], true);
+    let session_token = login_body["token"].as_str().unwrap().to_string();
+    assert!(session_token.starts_with("v1."));
+    let expires_at =
+        chrono::DateTime::parse_from_rfc3339(login_body["expires_at"].as_str().unwrap())
+            .expect("expires_at must be valid RFC3339");
+    assert!(expires_at.timestamp() > Utc::now().timestamp() + SESSION_TTL_SECS - 60);
+
+    // 4. Signed session token is accepted by /api/auth/status and /api/recipes.
+    let status_authed = app_v1
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/status")
+                .header("authorization", format!("Bearer {session_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status_authed.status(), StatusCode::OK);
+    assert_eq!(
+        read_json(status_authed).await,
+        json!({ "auth_required": true, "authenticated": true })
+    );
+
+    let recipes_resp = app_v1
+        .clone()
+        .oneshot(
+            Request::get("/api/recipes")
+                .header("authorization", format!("Bearer {session_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(recipes_resp.status(), StatusCode::OK);
+
+    // 5. Rotating API_AUTH_TOKEN invalidates previously issued session tokens immediately.
+    let app_v2 = build_router(AppState {
+        repo: repo.clone(),
+        dispatcher: dispatcher.clone(),
+        config: Arc::new(AppConfig {
+            api_auth_token: Some("rotated-passcode-v2".to_string()),
+            ..AppConfig::default()
+        }),
+    });
+    let rotated_recipes_resp = app_v2
+        .clone()
+        .oneshot(
+            Request::get("/api/recipes")
+                .header("authorization", format!("Bearer {session_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rotated_recipes_resp.status(), StatusCode::UNAUTHORIZED);
+
+    let rotated_status_resp = app_v2
+        .oneshot(
+            Request::get("/api/auth/status")
+                .header("authorization", format!("Bearer {session_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        read_json(rotated_status_resp).await,
+        json!({ "auth_required": true, "authenticated": false })
+    );
+
+    // 6. Brute-force lockout: 5 failed attempts from one IP -> 6th returns 429 + Retry-After.
+    for attempt in 0..5 {
+        let resp = app_v1
+            .clone()
+            .oneshot(
+                Request::post("/api/auth/login")
+                    .header("content-type", "application/json")
+                    .header("x-forwarded-for", "198.51.100.77, 10.0.0.1")
+                    .body(Body::from(
+                        json!({ "passcode": format!("guess-{attempt}") }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // Even a valid passcode from the locked-out IP returns 429 with Retry-After.
+    let locked_resp = app_v1
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/login")
+                .header("content-type", "application/json")
+                .header("x-forwarded-for", "198.51.100.77, 10.0.0.2")
+                .body(Body::from(
+                    json!({ "passcode": "cozy-kitchen-passcode" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(locked_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry_after: u64 = locked_resp
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .expect("429 response must include numeric Retry-After header");
+    assert!(retry_after >= 1);
+
+    // A different client IP is NOT affected by the lockout.
+    let other_ip_resp = app_v1
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/login")
+                .header("content-type", "application/json")
+                .header("x-forwarded-for", "198.51.100.88")
+                .body(Body::from(
+                    json!({ "passcode": "cozy-kitchen-passcode" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(other_ip_resp.status(), StatusCode::OK);
+
+    // 7. Brute-force via /api/auth/status or /api/recipes Bearer header is also locked out after 5 failures.
+    for attempt in 0..5 {
+        let resp = app_v1
+            .clone()
+            .oneshot(
+                Request::get("/api/auth/status")
+                    .header("x-forwarded-for", "198.51.100.90")
+                    .header("authorization", format!("Bearer wrong-guess-{attempt}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            read_json(resp).await,
+            json!({ "auth_required": true, "authenticated": false })
+        );
+    }
+
+    let status_locked = app_v1
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/status")
+                .header("x-forwarded-for", "198.51.100.90")
+                .header("authorization", "Bearer cozy-kitchen-passcode")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status_locked.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(status_locked.headers().get("retry-after").is_some());
+
+    let recipes_locked = app_v1
+        .clone()
+        .oneshot(
+            Request::get("/api/recipes")
+                .header("x-forwarded-for", "198.51.100.90")
+                .header("authorization", "Bearer cozy-kitchen-passcode")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(recipes_locked.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(recipes_locked.headers().get("retry-after").is_some());
+
+    // 8. /api/auth/login rejects oversized (>4 KiB) payloads with 413 Payload Too Large.
+    let huge_body = json!({ "passcode": "x".repeat(8192) }).to_string();
+    let huge_resp = app_v1
+        .oneshot(
+            Request::post("/api/auth/login")
+                .header("content-type", "application/json")
+                .header("x-forwarded-for", "198.51.100.91")
+                .body(Body::from(huge_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(huge_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn recipe_ingest_and_api_rate_limits_return_429_with_retry_after() {
+    let (app, _, _) = make_test_app();
+
+    // 1. POST /api/recipes/ingest allows 20 requests / 10 min per IP, 21st -> 429.
+    for i in 0..20 {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/recipes/ingest")
+                    .header("content-type", "application/json")
+                    .header("x-forwarded-for", "203.0.113.50")
+                    .body(Body::from(
+                        json!({ "caption": format!("カレーレシピ {i}") }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    }
+
+    let ingest_limited = app
+        .clone()
+        .oneshot(
+            Request::post("/api/recipes/ingest")
+                .header("content-type", "application/json")
+                .header("x-forwarded-for", "203.0.113.50")
+                .body(Body::from(json!({ "caption": "21件目" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ingest_limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(ingest_limited.headers().get("retry-after").is_some());
+
+    // Different IP still allowed for ingest.
+    let other_ip_ingest = app
+        .clone()
+        .oneshot(
+            Request::post("/api/recipes/ingest")
+                .header("content-type", "application/json")
+                .header("x-forwarded-for", "203.0.113.51")
+                .body(Body::from(json!({ "caption": "別IP" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(other_ip_ingest.status(), StatusCode::ACCEPTED);
+
+    // 2. Other /api/recipes* routes allow 120 requests / min per IP, 121st -> 429.
+    for _ in 0..120 {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/recipes")
+                    .header("x-forwarded-for", "203.0.113.60")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    let api_limited = app
+        .oneshot(
+            Request::get("/api/recipes")
+                .header("x-forwarded-for", "203.0.113.60")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(api_limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(api_limited.headers().get("retry-after").is_some());
+}
+
+struct TypedErrorAiClient {
+    kind: &'static str,
+}
+
+#[async_trait]
+impl RecipeAiClient for TypedErrorAiClient {
+    async fn extract_from_text(
+        &self,
+        _input: &TextExtractionRequest,
+    ) -> Result<ExtractedRecipe, AiError> {
+        Err(match self.kind {
+            "payload" => AiError::PayloadTooLarge(14 * 1024 * 1024),
+            "ssrf" => AiError::SsrfBlocked("blocked IPv4 target: 169.254.169.254".to_string()),
+            "media" => AiError::MediaFetch("CDN returned 403 Forbidden".to_string()),
+            "config" => AiError::Config("GEMINI_API_KEY is not configured".to_string()),
+            _ => AiError::Http(
+                "{\"error\":{\"message\":\"RAW_UPSTREAM_SECRET_DETAIL\"}}".to_string(),
+            ),
+        })
+    }
+
+    async fn enrich_with_media(
+        &self,
+        _input: &MediaEnrichmentRequest,
+    ) -> Result<ExtractedRecipe, AiError> {
+        self.extract_from_text(&TextExtractionRequest {
+            caption: None,
+            source_url: None,
+            source_author: None,
+        })
+        .await
+    }
+}
+
+#[tokio::test]
+async fn gemini_upstream_errors_are_sanitized_before_persisting_to_recipe() {
+    // 1. Real GeminiClient against local mock server returning raw upstream JSON/HTML body.
+    let mock_router = axum::Router::new().fallback(|| async {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            r#"{"error":{"code":500,"message":"INTERNAL_PROJECT_12345_QUOTA_SECRET","html":"<html>trace</html>"}}"#,
+        )
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+
+    let gemini = Arc::new(GeminiClient::new(
+        reqwest::Client::new(),
+        Some("test-gemini-key".to_string()),
+        "gemini-3.5-flash-lite".to_string(),
+        "gemini-3.5-flash-lite".to_string(),
+        format!("http://{addr}/v1beta"),
+    ));
+
+    let raw_err = gemini
+        .extract_from_text(&TextExtractionRequest {
+            caption: Some("オムライス".to_string()),
+            source_url: None,
+            source_author: None,
+        })
+        .await
+        .expect_err("mock HTTP 500 must fail");
+    let raw_err_str = raw_err.to_string();
+    assert!(!raw_err_str.contains("INTERNAL_PROJECT_12345_QUOTA_SECRET"));
+    assert!(!raw_err_str.contains("<html>"));
+
+    let repo = Arc::new(InMemoryRecipeRepository::new());
+    let pipeline = RecipePipeline::new(
+        repo.clone(),
+        gemini,
+        Arc::new(MockMediaFetcher::err("unused")),
+        Arc::new(RecordingMessenger::default()),
+        "https://magician.example.com".to_string(),
+    );
+    let recipe = repo
+        .create(Recipe::new_processing("default", "解析中", None, None))
+        .await
+        .unwrap();
+    pipeline
+        .execute(PipelineJob {
+            recipe_id: recipe.id,
+            owner_id: "default".to_string(),
+            caption: Some("オムライス".to_string()),
+            source_url: None,
+            source_author: None,
+            media_url: None,
+            inline_media: None,
+            reply_to_instagram_sender: None,
+        })
+        .await;
+
+    let failed = repo.get("default", recipe.id).await.unwrap().unwrap();
+    assert_eq!(failed.status, RecipeStatus::Failed);
+    let msg = failed.error_message.as_deref().unwrap_or("");
+    assert!(msg.contains("AIによるレシピ解析に失敗しました"));
+    assert!(!msg.contains("INTERNAL_PROJECT_12345_QUOTA_SECRET"));
+    assert!(!msg.contains("500"));
+    assert!(!msg.contains("<html>"));
+
+    server_handle.abort();
+
+    // 2. Distinct safe Japanese messages for PayloadTooLarge, SsrfBlocked, MediaFetch, Config.
+    for (kind, expected_fragment, forbidden_fragment) in [
+        ("payload", "サイズが大きすぎる", "14680064"),
+        ("ssrf", "セキュリティ上の制限", "169.254.169.254"),
+        ("media", "メディアの取得に失敗", "403 Forbidden"),
+        ("config", "AI解析の設定が未完了", "GEMINI_API_KEY"),
+    ] {
+        let ai = Arc::new(TypedErrorAiClient { kind });
+        let p = RecipePipeline::new(
+            repo.clone(),
+            ai,
+            Arc::new(MockMediaFetcher::err("unused")),
+            Arc::new(RecordingMessenger::default()),
+            "https://magician.example.com".to_string(),
+        );
+        let rec = repo
+            .create(Recipe::new_processing("default", "テスト", None, None))
+            .await
+            .unwrap();
+        p.execute(PipelineJob {
+            recipe_id: rec.id,
+            owner_id: "default".to_string(),
+            caption: Some("メモ".to_string()),
+            source_url: None,
+            source_author: None,
+            media_url: None,
+            inline_media: None,
+            reply_to_instagram_sender: None,
+        })
+        .await;
+        let stored = repo.get("default", rec.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, RecipeStatus::Failed);
+        let stored_msg = stored.error_message.as_deref().unwrap_or("");
+        assert!(
+            stored_msg.contains(expected_fragment),
+            "kind={kind} expected '{expected_fragment}' in '{stored_msg}'"
+        );
+        assert!(
+            !stored_msg.contains(forbidden_fragment),
+            "kind={kind} leaked '{forbidden_fragment}' in '{stored_msg}'"
+        );
     }
 }

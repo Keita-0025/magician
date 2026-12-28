@@ -1,9 +1,14 @@
 import {
   ApiError,
+  clearSessionToken,
   deleteRecipe as apiDeleteRecipe,
+  fetchAuthStatus as apiFetchAuthStatus,
   fetchRecipe as apiFetchRecipe,
   fetchRecipes as apiFetchRecipes,
+  getSessionToken,
   ingestRecipe as apiIngestRecipe,
+  loginWithPasscode as apiLoginWithPasscode,
+  setSessionToken,
   updateRecipe as apiUpdateRecipe,
 } from './api';
 import { DEMO_RECIPES, createDemoRecipeFromIngest } from './demoData';
@@ -111,6 +116,9 @@ export class RecipeStore {
   booted = $state(false);
   loadingDetail = $state(false);
   toastMessage = $state<string | null>(null);
+  authRequired = $state(false);
+  authenticated = $state(false);
+  checkingAuth = $state(false);
   checklist = $state<RecipeChecklistState>({
     recipeId: '',
     checkedIngredients: [],
@@ -139,11 +147,15 @@ export class RecipeStore {
 
   isDemoMode = $derived<boolean>(this.syncState === 'demo');
 
+  isLocked = $derived<boolean>(this.authRequired && !this.authenticated);
+
   private storage: RecipeStorage;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
   private initialized = false;
   private syncingPromise: Promise<void> | null = null;
+  private authEpoch = 0;
+  private storageClearPromise: Promise<void> | null = null;
   private detailRequestSeq = 0;
   private checklistRequestSeq = 0;
   private globalMutationSeq = 0;
@@ -338,22 +350,170 @@ export class RecipeStore {
     }
   }
 
+  private clearToast(): void {
+    if (this.toastTimer) {
+      clearTimeout(this.toastTimer);
+      this.toastTimer = null;
+    }
+    this.toastMessage = null;
+  }
+
+  private enqueueStorageClear(): Promise<void> {
+    const prev = this.storageClearPromise ?? Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(() => this.storage.clearAll())
+      .finally(() => {
+        if (this.storageClearPromise === next) {
+          this.storageClearPromise = null;
+        }
+      });
+    this.storageClearPromise = next;
+    return next;
+  }
+
+  private resetSessionState(options: {
+    clearStorage: boolean;
+    navigateToList?: boolean;
+  }): Promise<void> {
+    this.authEpoch += 1;
+    clearSessionToken();
+    this.stopPolling();
+    this.syncingPromise = null;
+    this.detailRequestSeq += 1;
+    this.checklistRequestSeq += 1;
+    this.globalMutationSeq += 1;
+    this.globalSyncSeq += 1;
+    this.recipeMutationSeq.clear();
+    this.recipeSyncSeq.clear();
+    this.serverUpdatedAt.clear();
+    this.memoMutationSeq.clear();
+    this.favoriteMutationSeq.clear();
+    this.pendingMutations.clear();
+    this.deletedRecipeIds.clear();
+    this.unsyncedLocalFields.clear();
+    this.inflightLocalFields.clear();
+    this.checklist = {
+      recipeId: '',
+      checkedIngredients: [],
+      completedSteps: [],
+    };
+    this.authRequired = true;
+    this.authenticated = false;
+    this.checkingAuth = false;
+    this.loadingDetail = false;
+    this.recipes = [];
+    this.lastSyncedAt = null;
+    this.syncState = 'idle';
+    this.clearToast();
+    if (options.navigateToList) {
+      this.navigateToList();
+    }
+    if (options.clearStorage) {
+      return this.enqueueStorageClear();
+    }
+    return Promise.resolve();
+  }
+
+  private handleUnauthorized(): void {
+    void this.resetSessionState({ clearStorage: true });
+  }
+
+  async login(passcode: string): Promise<void> {
+    const res = await apiLoginWithPasscode(passcode);
+    if (this.storageClearPromise) {
+      await this.storageClearPromise;
+    }
+    this.authEpoch += 1;
+    const epoch = this.authEpoch;
+
+    if (res.token) {
+      setSessionToken(res.token);
+    } else if (!res.auth_required) {
+      clearSessionToken();
+    }
+    this.authRequired = res.auth_required;
+    this.authenticated = true;
+    this.checkingAuth = false;
+    this.booted = true;
+
+    const needsDetailLookup = Boolean(this.selectedRecipeId);
+    if (needsDetailLookup) {
+      this.loadingDetail = true;
+    }
+
+    if (this.selectedRecipeId) {
+      await this.loadChecklist(this.selectedRecipeId);
+      if (this.authEpoch !== epoch || this.isLocked) return;
+    }
+
+    await this.syncWithServer({ silent: false });
+    if (this.authEpoch !== epoch || this.isLocked) {
+      throw new ApiError('認証に失敗しました', 401);
+    }
+
+    if (this.selectedRecipeId && !this.selectedRecipe && this.syncState === 'online') {
+      await this.fetchSingleRecipe(this.selectedRecipeId);
+    } else if (needsDetailLookup && this.detailRequestSeq === 0) {
+      this.loadingDetail = false;
+    }
+  }
+
+  async lock(): Promise<void> {
+    await this.resetSessionState({ clearStorage: true, navigateToList: true });
+  }
+
   async init(): Promise<void> {
     if (this.initialized) return;
     this.initialized = true;
+    const epoch = this.authEpoch;
 
     if (typeof window !== 'undefined') {
       this.selectedRecipeId = parseRecipeIdFromHash(window.location.hash);
       window.addEventListener('hashchange', this.handleHashChange);
     }
 
-    // 1. Instant boot from IndexedDB cache (0ms perceived load), ignoring any legacy demo items.
+    const hasStoredToken = getSessionToken().length > 0;
+    this.checkingAuth = true;
+
+    // 1. Preload IndexedDB cache & check auth status before exposing private recipes.
     const [rawCached, syncedAt] = await Promise.all([
       this.storage.getAllRecipes(),
       this.storage.getLastSyncedAt(),
     ]);
+    if (this.authEpoch !== epoch) return;
     const cached = stripDemoRecipes(rawCached);
-    if (cached.length > 0) {
+
+    let holdCachedUntilSync = false;
+    try {
+      const authStatus = await apiFetchAuthStatus();
+      if (this.authEpoch !== epoch) return;
+      this.authRequired = authStatus.auth_required;
+      this.authenticated = !authStatus.auth_required || authStatus.authenticated;
+      this.checkingAuth = false;
+
+      if (authStatus.auth_required && !authStatus.authenticated) {
+        await this.resetSessionState({ clearStorage: true });
+        this.booted = true;
+        return;
+      }
+    } catch (err) {
+      if (this.authEpoch !== epoch) return;
+      // Offline or backend without /api/auth/status: fall back to syncWithServer
+      // which enforces 401 Lock Screen and preserves offline IndexedDB when genuinely offline.
+      this.checkingAuth = false;
+      if (err instanceof ApiError) {
+        // Server responded with an HTTP error (e.g. 503/404): wait for syncWithServer
+        // before exposing cached private recipes so a 401 never flashes stale data.
+        holdCachedUntilSync = true;
+      }
+      if (hasStoredToken) {
+        this.authRequired = true;
+        this.authenticated = true;
+      }
+    }
+
+    if (!holdCachedUntilSync && cached.length > 0) {
       this.recipes = cached;
     }
     this.lastSyncedAt = syncedAt;
@@ -364,15 +524,27 @@ export class RecipeStore {
       this.loadingDetail = true;
     }
 
-    if (this.selectedRecipeId) {
+    if (this.selectedRecipeId && !holdCachedUntilSync) {
       await this.loadChecklist(this.selectedRecipeId);
+      if (this.authEpoch !== epoch || this.isLocked) return;
     }
 
     // 2. Full sync on boot so deletions on other devices are reconciled cleanly.
     await this.syncWithServer({ silent: false });
+    if (this.authEpoch !== epoch || this.isLocked) return;
+
+    if (this.selectedRecipeId && holdCachedUntilSync) {
+      await this.loadChecklist(this.selectedRecipeId);
+      if (this.authEpoch !== epoch || this.isLocked) return;
+    }
 
     // 3. If deep-linked recipe wasn't in initial batch, fetch it individually when online.
-    if (this.selectedRecipeId && !this.selectedRecipe && this.syncState === 'online') {
+    if (
+      !this.isLocked &&
+      this.selectedRecipeId &&
+      !this.selectedRecipe &&
+      this.syncState === 'online'
+    ) {
       await this.fetchSingleRecipe(this.selectedRecipeId);
     } else if (needsInitialDetailLookup && this.detailRequestSeq === 0) {
       this.loadingDetail = false;
@@ -384,10 +556,7 @@ export class RecipeStore {
       window.removeEventListener('hashchange', this.handleHashChange);
     }
     this.stopPolling();
-    if (this.toastTimer) {
-      clearTimeout(this.toastTimer);
-      this.toastTimer = null;
-    }
+    this.clearToast();
   }
 
   private handleHashChange = (): void => {
@@ -396,9 +565,11 @@ export class RecipeStore {
     if (nextId !== this.selectedRecipeId) {
       this.selectedRecipeId = nextId;
       if (nextId) {
-        void this.loadChecklist(nextId);
-        if (this.syncState === 'online') {
-          void this.fetchSingleRecipe(nextId);
+        if (!this.isLocked && !this.checkingAuth) {
+          void this.loadChecklist(nextId);
+          if (this.syncState === 'online') {
+            void this.fetchSingleRecipe(nextId);
+          }
         }
       } else {
         this.detailRequestSeq += 1;
@@ -421,7 +592,9 @@ export class RecipeStore {
 
   navigateToRecipe(id: string): void {
     this.selectedRecipeId = id;
-    void this.loadChecklist(id);
+    if (!this.isLocked && !this.checkingAuth) {
+      void this.loadChecklist(id);
+    }
     if (typeof window !== 'undefined') {
       const targetHash = `#/recipes/${encodeURIComponent(id)}`;
       if (window.location.hash !== targetHash) {
@@ -429,12 +602,13 @@ export class RecipeStore {
       }
       window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
     }
-    if (this.syncState === 'online') {
+    if (!this.isLocked && !this.checkingAuth && this.syncState === 'online') {
       void this.fetchSingleRecipe(id);
     }
   }
 
   showToast(message: string): void {
+    if (this.isLocked) return;
     this.toastMessage = message;
     if (this.toastTimer) {
       clearTimeout(this.toastTimer);
@@ -446,9 +620,15 @@ export class RecipeStore {
   }
 
   async syncWithServer(options: { silent?: boolean } = {}): Promise<void> {
+    if (this.isLocked) {
+      return;
+    }
     if (this.syncingPromise) {
       return this.syncingPromise;
     }
+
+    const epoch = this.authEpoch;
+    const isStaleAuth = () => this.authEpoch !== epoch || this.isLocked;
 
     const run = async () => {
       const previousState = this.syncState;
@@ -472,6 +652,7 @@ export class RecipeStore {
       try {
         const since = isFullSync ? null : this.lastSyncedAt;
         const response = await apiFetchRecipes(since);
+        if (isStaleAuth()) return;
         const plainIncoming = stripDemoRecipes(response.recipes).map(cloneRecipe);
 
         if (isFullSync) {
@@ -532,10 +713,12 @@ export class RecipeStore {
           let finalSyncedServerItems: Recipe[] = [];
           let finalRemovedServerIds: string[] = [];
           for (;;) {
+            if (isStaleAuth()) return;
             const seqBeforeStorage = this.globalMutationSeq;
             const syncSeqBeforeStorage = this.globalSyncSeq;
             const { list, skippedIncoming, syncedServerItems, removedServerIds } = reconcileFull();
             await this.storage.replaceRecipes(list);
+            if (isStaleAuth()) return;
             if (
               this.globalMutationSeq === seqBeforeStorage &&
               this.globalSyncSeq === syncSeqBeforeStorage
@@ -562,6 +745,7 @@ export class RecipeStore {
 
           if (!skippedAny) {
             await this.storage.setLastSyncedAt(response.server_time);
+            if (isStaleAuth()) return;
             this.lastSyncedAt = response.server_time;
           }
 
@@ -579,9 +763,11 @@ export class RecipeStore {
             await this.storage.upsertRecipes(
               remaining.map((item) => this.applyProtectedLocalFields(item)),
             );
+            if (isStaleAuth()) return;
           }
 
           for (;;) {
+            if (isStaleAuth()) return;
             const seqBefore = this.globalMutationSeq;
             const syncSeqBefore = this.globalSyncSeq;
             const newlyProtected: Recipe[] = [];
@@ -595,7 +781,8 @@ export class RecipeStore {
             }
             remaining = nextRemaining;
             for (const item of newlyProtected) {
-              await this.syncStorageWithLocal(item.id);
+              await this.syncStorageWithLocal(item.id, epoch);
+              if (isStaleAuth()) return;
             }
             if (
               this.globalMutationSeq === seqBefore &&
@@ -617,18 +804,33 @@ export class RecipeStore {
 
           if (remaining.length === plainIncoming.length) {
             await this.storage.setLastSyncedAt(response.server_time);
+            if (isStaleAuth()) return;
             this.lastSyncedAt = response.server_time;
           }
         }
 
+        if (isStaleAuth()) return;
+        this.authenticated = true;
+        if (getSessionToken().length > 0) {
+          this.authRequired = true;
+        }
         this.syncState = 'online';
         this.updatePolling();
-      } catch {
+      } catch (err) {
+        if (isStaleAuth()) return;
+        if (err instanceof ApiError && err.status === 401) {
+          this.handleUnauthorized();
+          return;
+        }
         this.stopPolling();
         if (this.recipes.length === 0) {
-          // Keep demo recipes strictly in memory; never persist demo data to IndexedDB.
-          this.recipes = sortByUpdatedDesc(DEMO_RECIPES.map(cloneRecipe));
-          this.syncState = 'demo';
+          if (this.isLocked || this.authRequired || getSessionToken().length > 0) {
+            this.syncState = this.isLocked ? 'idle' : 'offline';
+          } else {
+            // Keep demo recipes strictly in memory; never persist demo data to IndexedDB.
+            this.recipes = sortByUpdatedDesc(DEMO_RECIPES.map(cloneRecipe));
+            this.syncState = 'demo';
+          }
         } else if (previousState === 'demo' || this.isOnlyDemoData()) {
           this.syncState = 'demo';
         } else {
@@ -637,14 +839,18 @@ export class RecipeStore {
       }
     };
 
-    this.syncingPromise = run().finally(() => {
-      this.syncingPromise = null;
+    const promise = run().finally(() => {
+      if (this.syncingPromise === promise) {
+        this.syncingPromise = null;
+      }
     });
-    return this.syncingPromise;
+    this.syncingPromise = promise;
+    return promise;
   }
 
-  private async syncStorageWithLocal(id: string): Promise<void> {
+  private async syncStorageWithLocal(id: string, epoch = this.authEpoch): Promise<void> {
     for (;;) {
+      if (this.authEpoch !== epoch || this.isLocked) return;
       const seqBefore = this.globalMutationSeq;
       const syncSeqBefore = this.globalSyncSeq;
       const latestLocal = this.recipes.find((r) => r.id === id);
@@ -656,6 +862,7 @@ export class RecipeStore {
       ) {
         await this.storage.deleteRecipe(id);
       }
+      if (this.authEpoch !== epoch || this.isLocked) return;
       if (
         this.globalMutationSeq === seqBefore &&
         this.globalSyncSeq === syncSeqBefore
@@ -673,11 +880,15 @@ export class RecipeStore {
   }
 
   private async fetchSingleRecipe(id: string): Promise<void> {
+    if (this.isLocked) return;
+    const epoch = this.authEpoch;
+    const isStaleAuth = () => this.authEpoch !== epoch || this.isLocked;
     const seq = ++this.detailRequestSeq;
     const startMutationSeq = this.getMutationSeq(id);
     const startSyncSeq = this.getSyncSeq(id);
     const wasPendingAtStart = this.hasPendingMutation(id);
-    const isCurrent = () => this.detailRequestSeq === seq && this.selectedRecipeId === id;
+    const isCurrent = () =>
+      !isStaleAuth() && this.detailRequestSeq === seq && this.selectedRecipeId === id;
     const isStaleMutation = () =>
       wasPendingAtStart ||
       this.hasPendingMutation(id) ||
@@ -687,13 +898,19 @@ export class RecipeStore {
     this.loadingDetail = !this.recipes.some((r) => r.id === id);
     try {
       const fresh = cloneRecipe(await apiFetchRecipe(id));
-      if (isStaleMutation() || isStaleSync() || this.isOlderThanServer(id, fresh.updated_at)) {
+      if (
+        isStaleAuth() ||
+        isStaleMutation() ||
+        isStaleSync() ||
+        this.isOlderThanServer(id, fresh.updated_at)
+      ) {
         return;
       }
       const plainFresh = this.applyProtectedLocalFields(fresh);
       await this.storage.upsertRecipe(plainFresh);
+      if (isStaleAuth()) return;
       if (isStaleMutation() || isStaleSync() || this.isOlderThanServer(id, fresh.updated_at)) {
-        await this.syncStorageWithLocal(id);
+        await this.syncStorageWithLocal(id, epoch);
         return;
       }
       this.deletedRecipeIds.delete(plainFresh.id);
@@ -703,6 +920,11 @@ export class RecipeStore {
       this.recipes = mergeRecipeList(nonDemo, [plainFresh]);
       this.updatePolling();
     } catch (err) {
+      if (isStaleAuth()) return;
+      if (err instanceof ApiError && err.status === 401) {
+        this.handleUnauthorized();
+        return;
+      }
       if (err instanceof ApiError && err.status === 404) {
         if (isStaleMutation() || isStaleSync()) {
           return;
@@ -741,9 +963,12 @@ export class RecipeStore {
   }
 
   async toggleFavorite(id: string): Promise<void> {
+    if (this.isLocked) return;
     const target = this.recipes.find((r) => r.id === id);
     if (!target) return;
 
+    const epoch = this.authEpoch;
+    const isStaleAuth = () => this.authEpoch !== epoch || this.isLocked;
     const seq = this.beginMutation(id);
     const favSeq = this.bumpFavoriteMutationSeq(id);
     let markedInflight = false;
@@ -772,11 +997,13 @@ export class RecipeStore {
       }
       if (!isDemo) {
         await this.storage.upsertRecipe(optimistic);
+        if (isStaleAuth()) return;
       }
 
       if (shouldSyncOnline) {
         try {
           const savedRaw = cloneRecipe(await apiUpdateRecipe(id, { is_favorite: nextFavorite }));
+          if (isStaleAuth()) return;
           if (this.getFavoriteMutationSeq(id) === favSeq) {
             this.clearInflightLocalField(id, 'is_favorite');
             this.clearUnsyncedLocalField(id, 'is_favorite');
@@ -792,9 +1019,14 @@ export class RecipeStore {
             }
           }
         } catch (err) {
+          if (isStaleAuth()) return;
           if (this.getFavoriteMutationSeq(id) === favSeq) {
             this.clearInflightLocalField(id, 'is_favorite');
             markedInflight = false;
+          }
+          if (err instanceof ApiError && err.status === 401) {
+            this.handleUnauthorized();
+            return;
           }
           if (err instanceof ApiError && err.status === 404) {
             await this.purgeDeletedRecipe(id, {
@@ -808,17 +1040,22 @@ export class RecipeStore {
         }
       }
     } finally {
-      if (markedInflight && this.getFavoriteMutationSeq(id) === favSeq) {
-        this.clearInflightLocalField(id, 'is_favorite');
+      if (!isStaleAuth()) {
+        if (markedInflight && this.getFavoriteMutationSeq(id) === favSeq) {
+          this.clearInflightLocalField(id, 'is_favorite');
+        }
+        this.endMutation(id);
       }
-      this.endMutation(id);
     }
   }
 
   async saveMemo(id: string, memo: string): Promise<boolean> {
+    if (this.isLocked) return false;
     const target = this.recipes.find((r) => r.id === id);
     if (!target) return false;
 
+    const epoch = this.authEpoch;
+    const isStaleAuth = () => this.authEpoch !== epoch || this.isLocked;
     const seq = this.beginMutation(id);
     const memoSeq = this.bumpMemoMutationSeq(id);
     let markedInflight = false;
@@ -846,11 +1083,13 @@ export class RecipeStore {
       }
       if (!isDemo) {
         await this.storage.upsertRecipe(optimistic);
+        if (isStaleAuth()) return false;
       }
 
       if (shouldSyncOnline) {
         try {
           const savedRaw = cloneRecipe(await apiUpdateRecipe(id, { memo }));
+          if (isStaleAuth()) return false;
           if (this.getMemoMutationSeq(id) === memoSeq) {
             this.clearInflightLocalField(id, 'memo');
             this.clearUnsyncedLocalField(id, 'memo');
@@ -866,9 +1105,14 @@ export class RecipeStore {
             }
           }
         } catch (err) {
+          if (isStaleAuth()) return false;
           if (this.getMemoMutationSeq(id) === memoSeq) {
             this.clearInflightLocalField(id, 'memo');
             markedInflight = false;
+          }
+          if (err instanceof ApiError && err.status === 401) {
+            this.handleUnauthorized();
+            return false;
           }
           if (err instanceof ApiError && err.status === 404) {
             await this.purgeDeletedRecipe(id, {
@@ -883,14 +1127,19 @@ export class RecipeStore {
       }
       return true;
     } finally {
-      if (markedInflight && this.getMemoMutationSeq(id) === memoSeq) {
-        this.clearInflightLocalField(id, 'memo');
+      if (!isStaleAuth()) {
+        if (markedInflight && this.getMemoMutationSeq(id) === memoSeq) {
+          this.clearInflightLocalField(id, 'memo');
+        }
+        this.endMutation(id);
       }
-      this.endMutation(id);
     }
   }
 
   async updateRecipe(id: string, patch: UpdateRecipeRequest): Promise<Recipe> {
+    if (this.isLocked) {
+      throw new ApiError('認証が必要です', 401);
+    }
     const target = this.recipes.find((r) => r.id === id);
     if (!target) {
       throw new Error('対象のレシピが見つかりません');
@@ -927,6 +1176,8 @@ export class RecipeStore {
       }
     }
 
+    const epoch = this.authEpoch;
+    const isStaleAuth = () => this.authEpoch !== epoch || this.isLocked;
     const previous = toPlainRecipe(target);
     const isDemo = this.syncState === 'demo' || previous.owner_id === DEMO_OWNER_ID;
 
@@ -1008,9 +1259,11 @@ export class RecipeStore {
       this.recipes = mergeRecipeList(this.recipes, [optimistic]);
 
       const resetEditedChecklists = async () => {
+        if (isStaleAuth()) return;
         if (ingredientsChanged) {
           await this.resetIngredientChecks(id);
         }
+        if (isStaleAuth()) return;
         if (stepsChanged) {
           await this.resetStepCompletes(id);
         }
@@ -1023,9 +1276,15 @@ export class RecipeStore {
       }
 
       await this.storage.upsertRecipe(optimistic);
+      if (isStaleAuth()) {
+        throw new ApiError('認証が解除されました', 401);
+      }
 
       try {
         const savedRaw = cloneRecipe(await apiUpdateRecipe(id, cleanPatch));
+        if (isStaleAuth()) {
+          return savedRaw;
+        }
         if (memoSeq !== null && this.getMemoMutationSeq(id) === memoSeq) {
           this.clearInflightLocalField(id, 'memo');
           this.clearUnsyncedLocalField(id, 'memo');
@@ -1042,18 +1301,27 @@ export class RecipeStore {
         const saved = this.applyProtectedLocalFields(savedRaw);
         if (this.recipeMutationSeq.get(id) === seq && !this.deletedRecipeIds.has(id)) {
           await resetEditedChecklists();
+          if (isStaleAuth()) return saved;
         }
         if (this.recipeMutationSeq.get(id) === seq && !this.deletedRecipeIds.has(id)) {
           this.globalMutationSeq += 1;
           const nonDemo = stripDemoRecipes(this.recipes).map(toPlainRecipe);
           this.recipes = mergeRecipeList(nonDemo, [saved]);
           await this.storage.upsertRecipe(saved);
+          if (isStaleAuth()) return saved;
           this.syncState = 'online';
           this.updatePolling();
           this.showToast('レシピを保存しました');
         }
         return saved;
       } catch (err) {
+        if (isStaleAuth()) {
+          throw err;
+        }
+        if (err instanceof ApiError && err.status === 401) {
+          this.handleUnauthorized();
+          throw err;
+        }
         if (err instanceof ApiError && err.status === 404) {
           await this.purgeDeletedRecipe(id, {
             navigateToList: true,
@@ -1079,23 +1347,30 @@ export class RecipeStore {
             const currentWithoutId = this.recipes.filter((r) => r.id !== id).map(toPlainRecipe);
             this.recipes = mergeRecipeList(currentWithoutId, [previous]);
             await this.storage.upsertRecipe(previous);
-            this.showToast('レシピの保存に失敗しました');
+            if (!isStaleAuth()) {
+              this.showToast('レシピの保存に失敗しました');
+            }
           }
         }
         throw err;
       }
     } finally {
-      if (markedMemoInflight && memoSeq !== null && this.getMemoMutationSeq(id) === memoSeq) {
-        this.clearInflightLocalField(id, 'memo');
+      if (!isStaleAuth()) {
+        if (markedMemoInflight && memoSeq !== null && this.getMemoMutationSeq(id) === memoSeq) {
+          this.clearInflightLocalField(id, 'memo');
+        }
+        if (markedFavInflight && favSeq !== null && this.getFavoriteMutationSeq(id) === favSeq) {
+          this.clearInflightLocalField(id, 'is_favorite');
+        }
+        this.endMutation(id);
       }
-      if (markedFavInflight && favSeq !== null && this.getFavoriteMutationSeq(id) === favSeq) {
-        this.clearInflightLocalField(id, 'is_favorite');
-      }
-      this.endMutation(id);
     }
   }
 
   async removeRecipe(id: string): Promise<void> {
+    if (this.isLocked) return;
+    const epoch = this.authEpoch;
+    const isStaleAuth = () => this.authEpoch !== epoch || this.isLocked;
     const target = this.recipes.find((r) => r.id === id);
     const isDemo = this.syncState === 'demo' || target?.owner_id === DEMO_OWNER_ID;
 
@@ -1104,7 +1379,13 @@ export class RecipeStore {
       if (!isDemo && (this.syncState === 'online' || this.syncState === 'syncing')) {
         try {
           await apiDeleteRecipe(id);
+          if (isStaleAuth()) return;
         } catch (err) {
+          if (isStaleAuth()) return;
+          if (err instanceof ApiError && err.status === 401) {
+            this.handleUnauthorized();
+            return;
+          }
           if (!(err instanceof ApiError && err.status === 404)) {
             this.showToast('サーバーから削除できませんでした');
             return;
@@ -1113,16 +1394,22 @@ export class RecipeStore {
         }
       }
 
+      if (isStaleAuth()) return;
       await this.purgeDeletedRecipe(id, {
         navigateToList: true,
         toastMessage: 'レシピを削除しました',
       });
     } finally {
-      this.endMutation(id);
+      if (!isStaleAuth()) {
+        this.endMutation(id);
+      }
     }
   }
 
   async submitIngest(payload: IngestRecipeRequest): Promise<Recipe> {
+    if (this.isLocked) {
+      throw new ApiError('認証が必要です', 401);
+    }
     if (this.syncState === 'demo') {
       const localRecipe = createDemoRecipeFromIngest(payload);
       this.deletedRecipeIds.delete(localRecipe.id);
@@ -1139,7 +1426,20 @@ export class RecipeStore {
       );
     }
 
-    const created = cloneRecipe(await apiIngestRecipe(payload));
+    const epoch = this.authEpoch;
+    const isStaleAuth = () => this.authEpoch !== epoch || this.isLocked;
+    let created: Recipe;
+    try {
+      created = cloneRecipe(await apiIngestRecipe(payload));
+    } catch (err) {
+      if (!isStaleAuth() && err instanceof ApiError && err.status === 401) {
+        this.handleUnauthorized();
+      }
+      throw err;
+    }
+    if (isStaleAuth()) {
+      return created;
+    }
     this.deletedRecipeIds.delete(created.id);
     this.clearLocalFieldState(created.id);
     this.recordServerUpdatedAt(created.id, created.updated_at);
@@ -1147,6 +1447,9 @@ export class RecipeStore {
     const nonDemo = stripDemoRecipes(this.recipes).map(toPlainRecipe);
     this.recipes = mergeRecipeList(nonDemo, [created]);
     await this.storage.upsertRecipe(created);
+    if (isStaleAuth()) {
+      return created;
+    }
     this.syncState = 'online';
     this.updatePolling();
     this.showToast('レシピの取り込みを開始しました');
@@ -1154,9 +1457,16 @@ export class RecipeStore {
   }
 
   async loadChecklist(recipeId: string): Promise<void> {
+    if (this.isLocked) return;
+    const epoch = this.authEpoch;
     const seq = ++this.checklistRequestSeq;
     const loaded = await this.storage.getChecklist(recipeId);
-    if (this.checklistRequestSeq === seq && this.selectedRecipeId === recipeId) {
+    if (
+      this.authEpoch === epoch &&
+      !this.isLocked &&
+      this.checklistRequestSeq === seq &&
+      this.selectedRecipeId === recipeId
+    ) {
       this.checklist = loaded;
     }
   }
@@ -1165,11 +1475,14 @@ export class RecipeStore {
     recipeId: string,
     mutate: (current: RecipeChecklistState) => RecipeChecklistState,
   ): Promise<void> {
+    if (this.isLocked) return;
+    const epoch = this.authEpoch;
     const seq = ++this.checklistRequestSeq;
     const current =
       this.checklist.recipeId === recipeId
         ? toPlainChecklist(this.checklist)
         : await this.storage.getChecklist(recipeId);
+    if (this.authEpoch !== epoch || this.isLocked) return;
     const updated = normalizeChecklist(mutate({ ...current, recipeId }));
     if (this.checklistRequestSeq === seq && this.selectedRecipeId === recipeId) {
       this.checklist = updated;

@@ -9,6 +9,7 @@ use reqwest::redirect::Policy;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use thiserror::Error;
+use tracing::warn;
 use url::{Host, Url};
 
 use crate::domain::{
@@ -42,6 +43,29 @@ pub enum AiError {
     SsrfBlocked(String),
     #[error("media payload exceeds maximum allowed size ({0} bytes)")]
     PayloadTooLarge(usize),
+}
+
+impl AiError {
+    /// Returns a safe, user-facing Japanese error message that never exposes raw upstream bodies.
+    pub fn user_facing_message(&self) -> &'static str {
+        match self {
+            Self::PayloadTooLarge(_) => {
+                "動画・画像のサイズが大きすぎるため解析できませんでした。短い動画や別の画像でお試しください。"
+            }
+            Self::SsrfBlocked(_) => {
+                "指定されたメディアURLはセキュリティ上の制限により読み込めませんでした。"
+            }
+            Self::MediaFetch(_) => {
+                "メディアの取得に失敗しました。URLの有効期限切れやアクセス制限の可能性があります。"
+            }
+            Self::Config(_) => {
+                "AI解析の設定が未完了のため処理できませんでした。しばらくしてから再度お試しください。"
+            }
+            Self::Http(_) | Self::InvalidResponse(_) => {
+                "AIによるレシピ解析に失敗しました。しばらく時間をおいて再度お試しください。"
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -436,23 +460,38 @@ impl GeminiClient {
             .json(&body)
             .send()
             .await
-            .map_err(|e| AiError::Http(format!("Gemini API request failed: {e}")))?;
+            .map_err(|e| {
+                warn!(model, error = %e, "Gemini API HTTP transport error");
+                AiError::Http("Gemini API request failed".to_string())
+            })?;
 
         let status = response.status();
-        let text = response
-            .text()
-            .await
-            .map_err(|e| AiError::Http(format!("failed reading Gemini response body: {e}")))?;
+        let text = response.text().await.map_err(|e| {
+            warn!(model, status = %status, error = %e, "failed reading Gemini response body");
+            AiError::Http("failed reading Gemini response body".to_string())
+        })?;
 
         if !status.is_success() {
+            warn!(
+                model,
+                status = %status,
+                body = %truncate_error(&text, 400),
+                "Gemini API returned non-success HTTP status"
+            );
             return Err(AiError::Http(format!(
-                "Gemini API returned HTTP {status}: {}",
-                truncate_error(&text, 400)
+                "Gemini API returned HTTP {}",
+                status.as_u16()
             )));
         }
 
         let envelope: GeminiResponseEnvelope = serde_json::from_str(&text).map_err(|e| {
-            AiError::InvalidResponse(format!("failed decoding Gemini envelope: {e}"))
+            warn!(
+                model,
+                error = %e,
+                body = %truncate_error(&text, 400),
+                "failed decoding Gemini response envelope"
+            );
+            AiError::InvalidResponse("failed decoding Gemini envelope".to_string())
         })?;
 
         let raw_json = envelope
@@ -462,10 +501,19 @@ impl GeminiClient {
             .filter_map(|p| p.text)
             .find(|t| !t.trim().is_empty())
             .ok_or_else(|| {
+                warn!(model, "Gemini response contained no text candidate");
                 AiError::InvalidResponse("Gemini response contained no text candidate".to_string())
             })?;
 
-        parse_and_validate_gemini_response(&raw_json)
+        parse_and_validate_gemini_response(&raw_json).map_err(|e| {
+            warn!(
+                model,
+                error = %e,
+                body = %truncate_error(&raw_json, 400),
+                "failed parsing structured recipe JSON from Gemini"
+            );
+            AiError::InvalidResponse("invalid recipe JSON from Gemini".to_string())
+        })
     }
 }
 

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
   import IngestModal from './components/IngestModal.svelte';
+  import PasscodeLock from './components/PasscodeLock.svelte';
   import RecipeDetail from './components/RecipeDetail.svelte';
   import RecipeEditor from './components/RecipeEditor.svelte';
   import RecipeList from './components/RecipeList.svelte';
@@ -11,6 +12,19 @@
   let editingRecipeId = $state<string | null>(null);
   let unsavedMemo = $state<{ recipeId: string; memo: string } | null>(null);
   let editSessionSeq = 0;
+
+  $effect(() => {
+    if (recipeStore.isLocked) {
+      if (ingestOpen) ingestOpen = false;
+      if (editingRecipeId !== null) {
+        editSessionSeq += 1;
+        editingRecipeId = null;
+      }
+      if (unsavedMemo !== null) {
+        unsavedMemo = null;
+      }
+    }
+  });
 
   $effect(() => {
     const selectedId = recipeStore.selectedRecipeId;
@@ -75,7 +89,13 @@
 </script>
 
 <div class="app-shell">
-  {#if recipeStore.selectedRecipeId}
+  {#if recipeStore.checkingAuth}
+    <div class="detail-fallback" role="status" aria-live="polite">
+      <p>認証状態を確認しています...</p>
+    </div>
+  {:else if recipeStore.isLocked}
+    <PasscodeLock onSubmit={(passcode) => recipeStore.login(passcode)} />
+  {:else if recipeStore.selectedRecipeId}
     {#if recipeStore.selectedRecipe}
       {#if isEditing}
         <RecipeEditor
@@ -148,6 +168,8 @@
       activeTag={recipeStore.activeTag}
       favoritesOnly={recipeStore.favoritesOnly}
       syncState={recipeStore.syncState}
+      showLockButton={recipeStore.authRequired}
+      onLock={() => void recipeStore.lock()}
       onQueryChange={(v) => (recipeStore.query = v)}
       onTagSelect={(tag) => (recipeStore.activeTag = tag)}
       onFavoritesToggle={(only) => (recipeStore.favoritesOnly = only)}
@@ -157,16 +179,18 @@
     />
   {/if}
 
-  <IngestModal
-    open={ingestOpen}
-    isDemoMode={recipeStore.isDemoMode}
-    onClose={() => (ingestOpen = false)}
-    onSubmit={(payload) => recipeStore.submitIngest(payload)}
-    onCreated={(recipe) => {
-      ingestOpen = false;
-      recipeStore.navigateToRecipe(recipe.id);
-    }}
-  />
+  {#if !recipeStore.isLocked && !recipeStore.checkingAuth}
+    <IngestModal
+      open={ingestOpen}
+      isDemoMode={recipeStore.isDemoMode}
+      onClose={() => (ingestOpen = false)}
+      onSubmit={(payload) => recipeStore.submitIngest(payload)}
+      onCreated={(recipe) => {
+        ingestOpen = false;
+        recipeStore.navigateToRecipe(recipe.id);
+      }}
+    />
+  {/if}
 
   {#if recipeStore.toastMessage}
     <div class="toast" role="status" aria-live="polite">

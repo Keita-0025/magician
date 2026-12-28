@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { SESSION_TOKEN_STORAGE_KEY, getSessionToken, setSessionToken } from './api';
 import { DEMO_RECIPES } from './demoData';
 import { createStorage, type RecipeStorage } from './storage';
 import { RecipeStore } from './store.svelte';
@@ -136,20 +137,20 @@ describe('RecipeStore', () => {
       updated_at: '2026-12-27T12:00:00Z',
     });
 
-    const mockFetch = vi
-      .fn()
-      // Boot full sync returns r1 and r2
-      .mockResolvedValueOnce(
-        jsonResponse({ recipes: [r1, r2], server_time: '2026-12-27T11:30:00Z' }),
-      )
-      // Silent poll returns differential update for r2
-      .mockResolvedValueOnce(
-        jsonResponse({ recipes: [r2Updated], server_time: '2026-12-27T12:05:00Z' }),
-      )
-      // Manual refresh returns only r2Updated (r1 was deleted on server)
-      .mockResolvedValueOnce(
-        jsonResponse({ recipes: [r2Updated], server_time: '2026-12-27T12:10:00Z' }),
-      );
+    let recipeFetchCount = 0;
+    const mockFetch = vi.fn(async (input: string) => {
+      if (input === '/api/auth/status') {
+        return jsonResponse({ auth_required: false, authenticated: true });
+      }
+      recipeFetchCount += 1;
+      if (recipeFetchCount === 1) {
+        return jsonResponse({ recipes: [r1, r2], server_time: '2026-12-27T11:30:00Z' });
+      }
+      if (recipeFetchCount === 2) {
+        return jsonResponse({ recipes: [r2Updated], server_time: '2026-12-27T12:05:00Z' });
+      }
+      return jsonResponse({ recipes: [r2Updated], server_time: '2026-12-27T12:10:00Z' });
+    });
     vi.stubGlobal('fetch', mockFetch);
 
     const store = new RecipeStore(storage);
@@ -164,10 +165,12 @@ describe('RecipeStore', () => {
     expect(store.recipes.map((r) => r.id)).toEqual(['r2']);
     expect((await storage.getAllRecipes()).map((r) => r.id)).toEqual(['r2']);
 
-    const urls = (mockFetch.mock.calls as unknown as Array<[string]>).map((c) => c[0]);
-    expect(urls[0]).toBe('/api/recipes');
-    expect(urls[1]).toContain('/api/recipes?updated_since=');
-    expect(urls[2]).toBe('/api/recipes');
+    const recipeUrls = (mockFetch.mock.calls as unknown as Array<[string]>)
+      .map((c) => c[0])
+      .filter((u) => u.startsWith('/api/recipes'));
+    expect(recipeUrls[0]).toBe('/api/recipes');
+    expect(recipeUrls[1]).toContain('/api/recipes?updated_since=');
+    expect(recipeUrls[2]).toBe('/api/recipes');
 
     store.destroy();
   });
@@ -259,6 +262,9 @@ describe('RecipeStore', () => {
     vi.stubGlobal(
       'fetch',
       vi.fn((input: string) => {
+        if (input === '/api/auth/status') {
+          return Promise.resolve(jsonResponse({ auth_required: false, authenticated: true }));
+        }
         if (input === '/api/recipes') {
           return Promise.resolve(
             jsonResponse({ recipes: [], server_time: '2026-12-27T12:00:00Z' }),
@@ -464,6 +470,9 @@ describe('RecipeStore', () => {
     const processing = makeRealRecipe({ id: 'proc-1', status: 'processing' });
     const enriching = makeRealRecipe({ id: 'enr-1', status: 'enriching' });
     const mockFetch = vi.fn(async (input: string) => {
+      if (input === '/api/auth/status') {
+        return jsonResponse({ auth_required: false, authenticated: true });
+      }
       if (input === '/api/recipes') {
         return jsonResponse({
           recipes: [initial, processing, enriching],
@@ -489,7 +498,10 @@ describe('RecipeStore', () => {
     await expect(store.updateRecipe('enr-1', { title: '変更' })).rejects.toThrow(
       'AI解析中のため保存できません',
     );
-    expect(mockFetch).toHaveBeenCalledTimes(1);
+    const recipeCalls = (mockFetch.mock.calls as unknown as Array<[string]>).filter((c) =>
+      c[0].startsWith('/api/recipes'),
+    );
+    expect(recipeCalls).toHaveLength(1);
 
     store.destroy();
   });
@@ -1685,5 +1697,288 @@ describe('RecipeStore', () => {
     expect(store.recipes[0].memo).toBe('メモC');
 
     store.destroy();
+  });
+
+  it('locks app without falling back to demo recipes on startup auth_required or HTTP 401, and unlocks via login()', async () => {
+    const lsMap = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      get length() {
+        return lsMap.size;
+      },
+      clear: () => lsMap.clear(),
+      getItem: (k: string) => (lsMap.has(k) ? (lsMap.get(k) ?? null) : null),
+      key: (i: number) => Array.from(lsMap.keys())[i] ?? null,
+      removeItem: (k: string) => {
+        lsMap.delete(k);
+      },
+      setItem: (k: string, v: string) => {
+        lsMap.set(k, String(v));
+      },
+    } as Storage);
+
+    setSessionToken('expired-or-rotated-token');
+    const storage = createStructuredCloneEnforcingStorage();
+    const real = makeRealRecipe({ id: 'private-1', title: '個人レシピ' });
+    await storage.upsertRecipe(real);
+
+    let activeToken = 'v1.1893456000.0123456789abcdef0123456789abcdef.sig';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const auth = (init?.headers as Record<string, string> | undefined)?.Authorization;
+        if (input === '/api/auth/status') {
+          return jsonResponse({
+            auth_required: true,
+            authenticated: auth === `Bearer ${activeToken}`,
+          });
+        }
+        if (input === '/api/auth/login' && init?.method === 'POST') {
+          const body = JSON.parse(String(init.body)) as { passcode?: string };
+          if (body.passcode === 'my-secret') {
+            return jsonResponse({
+              auth_required: true,
+              token: activeToken,
+              expires_at: '2027-01-27T00:00:00Z',
+            });
+          }
+          return jsonResponse({ error: 'invalid passcode' }, 401);
+        }
+        if (input === '/api/recipes') {
+          if (auth !== `Bearer ${activeToken}`) {
+            return jsonResponse({ error: 'invalid authorization token' }, 401);
+          }
+          return jsonResponse({ recipes: [real], server_time: '2026-12-28T12:00:00Z' });
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    const store = new RecipeStore(storage);
+    await store.init();
+
+    // Invalid stored token was cleared; app is locked and does NOT fall back to demo data.
+    expect(store.authRequired).toBe(true);
+    expect(store.authenticated).toBe(false);
+    expect(store.isLocked).toBe(true);
+    expect(store.checkingAuth).toBe(false);
+    expect(store.syncState).not.toBe('demo');
+    expect(store.recipes).toEqual([]);
+    expect(getSessionToken()).toBe('');
+
+    // Wrong passcode fails with 401 and keeps app locked.
+    await expect(store.login('wrong')).rejects.toMatchObject({ status: 401 });
+    expect(store.isLocked).toBe(true);
+
+    // Valid passcode saves session token to localStorage and syncs recipes immediately.
+    await store.login('my-secret');
+    expect(lsMap.get(SESSION_TOKEN_STORAGE_KEY)).toBe(activeToken);
+    expect(store.authRequired).toBe(true);
+    expect(store.authenticated).toBe(true);
+    expect(store.isLocked).toBe(false);
+    expect(store.syncState).toBe('online');
+    expect(store.recipes.map((r) => r.id)).toEqual(['private-1']);
+
+    // Mid-session key rotation -> API returns 401 -> clears token and locks app without demo fallback.
+    activeToken = 'v1.1893456000.fedcba9876543210fedcba9876543210.newsig';
+    await store.syncWithServer({ silent: false });
+    expect(store.isLocked).toBe(true);
+    expect(store.syncState).not.toBe('demo');
+    expect(store.recipes).toEqual([]);
+    expect(getSessionToken()).toBe('');
+
+    // Re-login then manual lock() clears token, recipes, and IndexedDB cache.
+    await store.login('my-secret');
+    expect(store.isLocked).toBe(false);
+    expect(store.recipes.map((r) => r.id)).toEqual(['private-1']);
+
+    await store.lock();
+    expect(store.isLocked).toBe(true);
+    expect(store.recipes).toEqual([]);
+    expect(getSessionToken()).toBe('');
+    expect(await storage.getAllRecipes()).toEqual([]);
+
+    store.destroy();
+  });
+
+  it('locks app instead of demo fallback when /api/recipes directly returns 401, while preserving offline IndexedDB when genuinely offline', async () => {
+    const lsMap = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      get length() {
+        return lsMap.size;
+      },
+      clear: () => lsMap.clear(),
+      getItem: (k: string) => (lsMap.has(k) ? (lsMap.get(k) ?? null) : null),
+      key: (i: number) => Array.from(lsMap.keys())[i] ?? null,
+      removeItem: (k: string) => {
+        lsMap.delete(k);
+      },
+      setItem: (k: string, v: string) => {
+        lsMap.set(k, String(v));
+      },
+    } as Storage);
+
+    // 1. Direct 401 on /api/recipes (even if /api/auth/status errored) must lock without demo data.
+    const storage1 = createStructuredCloneEnforcingStorage();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string) => {
+        if (input === '/api/auth/status') {
+          return new Response('unavailable', { status: 503 });
+        }
+        return jsonResponse({ error: 'missing or invalid authorization token' }, 401);
+      }),
+    );
+    const store1 = new RecipeStore(storage1);
+    await store1.init();
+    expect(store1.isLocked).toBe(true);
+    expect(store1.syncState).not.toBe('demo');
+    expect(store1.recipes).toEqual([]);
+    store1.destroy();
+
+    // 2. Authenticated user with cached IndexedDB recipes who goes genuinely offline retains offline access.
+    setSessionToken('v1.1893456000.0123456789abcdef0123456789abcdef.sig');
+    const storage2 = createStructuredCloneEnforcingStorage();
+    const cached = makeRealRecipe({ id: 'offline-authed-1', title: 'オフライン調理用レシピ' });
+    await storage2.upsertRecipe(cached);
+    await storage2.setLastSyncedAt('2026-12-28T10:00:00Z');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new TypeError('Failed to fetch');
+      }),
+    );
+
+    const store2 = new RecipeStore(storage2);
+    await store2.init();
+    expect(store2.isLocked).toBe(false);
+    expect(store2.authRequired).toBe(true);
+    expect(store2.authenticated).toBe(true);
+    expect(store2.syncState).toBe('offline');
+    expect(store2.recipes.map((r) => r.id)).toEqual(['offline-authed-1']);
+    store2.destroy();
+  });
+
+  it('prevents stale in-flight sync/401 races across lock() and re-login, wipes IndexedDB on 401, and never shows demo when authRequired', async () => {
+    const lsMap = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      get length() {
+        return lsMap.size;
+      },
+      clear: () => lsMap.clear(),
+      getItem: (k: string) => (lsMap.has(k) ? (lsMap.get(k) ?? null) : null),
+      key: (i: number) => Array.from(lsMap.keys())[i] ?? null,
+      removeItem: (k: string) => {
+        lsMap.delete(k);
+      },
+      setItem: (k: string, v: string) => {
+        lsMap.set(k, String(v));
+      },
+    } as Storage);
+
+    const storage = createStructuredCloneEnforcingStorage();
+    const real = makeRealRecipe({ id: 'race-auth-1', title: '秘密のレシピ' });
+    setSessionToken('tok-v1');
+
+    let resolveStaleSync: ((res: Response) => void) | null = null;
+    let recipesCall = 0;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string, init?: RequestInit) => {
+        if (input === '/api/auth/status') {
+          return Promise.resolve(jsonResponse({ auth_required: true, authenticated: true }));
+        }
+        if (input === '/api/auth/login' && init?.method === 'POST') {
+          return Promise.resolve(
+            jsonResponse({
+              auth_required: true,
+              token: 'tok-v2',
+              expires_at: '2027-01-27T00:00:00Z',
+            }),
+          );
+        }
+        if (input === '/api/recipes') {
+          recipesCall += 1;
+          if (recipesCall === 1) {
+            return Promise.resolve(
+              jsonResponse({ recipes: [real], server_time: '2026-12-28T12:00:00Z' }),
+            );
+          }
+          if (recipesCall === 2) {
+            return new Promise<Response>((resolve) => {
+              resolveStaleSync = resolve;
+            });
+          }
+          return Promise.resolve(
+            jsonResponse({ recipes: [], server_time: '2026-12-28T12:05:00Z' }),
+          );
+        }
+        return Promise.resolve(jsonResponse({}, 404));
+      }),
+    );
+
+    const store = new RecipeStore(storage);
+    await store.init();
+    expect(store.recipes.map((r) => r.id)).toEqual(['race-auth-1']);
+
+    // 1. Start sync, then manually lock() before sync resolves with 200 -> must stay locked & IndexedDB empty.
+    const inflightSync = store.syncWithServer({ silent: false });
+    await store.lock();
+    expect(store.isLocked).toBe(true);
+
+    resolveStaleSync!(jsonResponse({ recipes: [real], server_time: '2026-12-28T12:01:00Z' }));
+    await inflightSync;
+    expect(store.isLocked).toBe(true);
+    expect(store.recipes).toEqual([]);
+    expect(await storage.getAllRecipes()).toEqual([]);
+
+    // 2. Re-login when server has 0 recipes, then go offline -> must NOT fall back to DEMO_RECIPES!
+    await store.login('passcode');
+    expect(store.isLocked).toBe(false);
+    expect(store.authRequired).toBe(true);
+    expect(store.recipes).toEqual([]);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new TypeError('Offline');
+      }),
+    );
+    await store.syncWithServer({ silent: false });
+    expect(store.syncState).toBe('offline');
+    expect(store.syncState).not.toBe('demo');
+    expect(store.recipes).toEqual([]);
+    store.destroy();
+
+    // 3. Startup 401 wipes IndexedDB so a subsequent offline reload cannot bypass the lock screen.
+    const storageRevoked = createStructuredCloneEnforcingStorage();
+    await storageRevoked.upsertRecipe(real);
+    setSessionToken('revoked-token');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string) => {
+        if (input === '/api/auth/status') {
+          return jsonResponse({ auth_required: true, authenticated: false });
+        }
+        return jsonResponse({ error: 'unauthorized' }, 401);
+      }),
+    );
+    const revokedStore = new RecipeStore(storageRevoked);
+    await revokedStore.init();
+    expect(revokedStore.isLocked).toBe(true);
+    expect(await storageRevoked.getAllRecipes()).toEqual([]);
+    revokedStore.destroy();
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new TypeError('Offline');
+      }),
+    );
+    const offlineAfterRevoke = new RecipeStore(storageRevoked);
+    await offlineAfterRevoke.init();
+    expect(offlineAfterRevoke.recipes.some((r) => r.id === 'race-auth-1')).toBe(false);
+    offlineAfterRevoke.destroy();
   });
 });
