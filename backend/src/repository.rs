@@ -49,6 +49,7 @@ pub trait RecipeRepository: Send + Sync {
         owner_id: &str,
         id: Uuid,
         extracted: ExtractedRecipe,
+        cover_image: Option<String>,
         status: RecipeStatus,
     ) -> Result<Option<Recipe>, RepoError>;
     async fn mark_failed(
@@ -303,9 +304,14 @@ impl RecipeRepository for PgRecipeRepository {
         owner_id: &str,
         id: Uuid,
         extracted: ExtractedRecipe,
+        cover_image: Option<String>,
         status: RecipeStatus,
     ) -> Result<Option<Recipe>, RepoError> {
         let cook_time = cook_time_to_i32(extracted.cook_time_minutes)?;
+        let validated_cover = cover_image
+            .as_deref()
+            .map(validate_cover_image)
+            .transpose()?;
         let sql = format!(
             "UPDATE recipes
              SET title = $3,
@@ -317,6 +323,7 @@ impl RecipeRepository for PgRecipeRepository {
                  steps = $9,
                  is_generated_recipe = $10,
                  status = $11,
+                 cover_image = COALESCE(cover_image, $12),
                  error_message = NULL,
                  updated_at = clock_timestamp()
              WHERE owner_id = $1 AND id = $2
@@ -335,6 +342,7 @@ impl RecipeRepository for PgRecipeRepository {
             .bind(Json(&extracted.steps))
             .bind(extracted.is_generated_recipe)
             .bind(status.as_str())
+            .bind(&validated_cover)
             .fetch_optional(&self.pool)
             .await?;
 
@@ -609,9 +617,14 @@ impl RecipeRepository for InMemoryRecipeRepository {
         owner_id: &str,
         id: Uuid,
         extracted: ExtractedRecipe,
+        cover_image: Option<String>,
         status: RecipeStatus,
     ) -> Result<Option<Recipe>, RepoError> {
         cook_time_to_i32(extracted.cook_time_minutes)?;
+        let validated_cover = cover_image
+            .as_deref()
+            .map(validate_cover_image)
+            .transpose()?;
         let mut guard = self.records.write().await;
         let Some(recipe) = guard.get_mut(&id).filter(|r| r.owner_id == owner_id) else {
             return Ok(None);
@@ -625,6 +638,9 @@ impl RecipeRepository for InMemoryRecipeRepository {
         recipe.ingredients = extracted.ingredients;
         recipe.steps = extracted.steps;
         recipe.is_generated_recipe = extracted.is_generated_recipe;
+        if recipe.cover_image.is_none() {
+            recipe.cover_image = validated_cover;
+        }
         recipe.status = status;
         recipe.error_message = None;
         recipe.updated_at = next_updated_at(recipe.updated_at);

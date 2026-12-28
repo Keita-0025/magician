@@ -27,7 +27,8 @@ const SYSTEM_INSTRUCTION: &str = "\
 \n3. 元データに料理名・完成写真・短い映像しかなく、具体的な分量や手順が不足している場合は、再現性の高い美味しいレシピを補完・再構成し、`is_generated_recipe` を `true` にすること。\
 \n4. 分量（`amount`）は計算しやすい数値（例: 0.5, 1, 200）とし、適量・少々など数値化できない場合は `amount` を `null`、`unit` に「適量」「少々」を入れること。\
 \n5. `servings` は正の数値（不明なら 2）とし、`steps` は 1 から始まる連番にすること。\
-\n6. 出力は必ず指定されたJSONスキーマに厳密に従うこと。";
+\n6. 出力は必ず指定されたJSONスキーマに厳密に従うこと。\
+\n7. 動画入力時は、完成した料理が一番おいしそうに映っている瞬間の秒数（例: 12.5）を `cover_timestamp_seconds` に返すこと。完成カットが見つからない場合や、静止画・テキストのみの場合は `null` にすること。";
 
 #[derive(Debug, Error)]
 pub enum AiError {
@@ -534,8 +535,11 @@ impl RecipeAiClient for GeminiClient {
             prompt.push_str(&format!("キャプション・メモ:\n{caption}\n"));
         }
 
-        self.generate_recipe_json(&self.text_model, vec![json!({ "text": prompt })])
-            .await
+        let mut recipe = self
+            .generate_recipe_json(&self.text_model, vec![json!({ "text": prompt })])
+            .await?;
+        recipe.cover_timestamp_seconds = None;
+        Ok(recipe)
     }
 
     async fn enrich_with_media(
@@ -545,6 +549,21 @@ impl RecipeAiClient for GeminiClient {
         let mut prompt = String::from(
             "添付された画像・動画の内容を確認し、キャプションや下書きの不足・誤りを補完して完成版レシピを作成してください。\n",
         );
+        if input
+            .media
+            .mime_type
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("video/")
+        {
+            prompt.push_str(
+                "動画の中で完成した料理が一番おいしそうに映っている瞬間の秒数（例: 12.5）を `cover_timestamp_seconds` に返してください。完成カットが見つからない場合は `null` にしてください。\n",
+            );
+        } else {
+            prompt.push_str(
+                "静止画入力のため `cover_timestamp_seconds` は `null` にしてください。\n",
+            );
+        }
         if let Some(author) = &input.source_author {
             prompt.push_str(&format!("投稿者: {author}\n"));
         }
@@ -615,7 +634,8 @@ fn recipe_response_schema() -> Value {
                     "required": ["order", "instruction"]
                 }
             },
-            "is_generated_recipe": { "type": "BOOLEAN" }
+            "is_generated_recipe": { "type": "BOOLEAN" },
+            "cover_timestamp_seconds": { "type": "NUMBER", "nullable": true }
         },
         "required": [
             "title",
@@ -669,6 +689,17 @@ struct RawExtractedRecipe {
     steps: Vec<RawStep>,
     #[serde(default)]
     is_generated_recipe: bool,
+    #[serde(default)]
+    cover_timestamp_seconds: Option<Value>,
+}
+
+/// Maximum accepted timestamp hint (in seconds) for automatic video thumbnail extraction.
+pub const MAX_COVER_TIMESTAMP_SECONDS: f64 = 600.0;
+
+/// Sanitizes an optional video timestamp hint, keeping only finite values within `0.0..=600.0`.
+pub fn sanitize_cover_timestamp_seconds(raw: Option<f64>) -> Option<f64> {
+    raw.filter(|v| v.is_finite() && (0.0..=MAX_COVER_TIMESTAMP_SECONDS).contains(v))
+        .map(|v| if v == 0.0 { 0.0 } else { v })
 }
 
 #[derive(Debug, Deserialize)]
@@ -766,6 +797,13 @@ pub fn parse_and_validate_gemini_response(raw_json: &str) -> Result<ExtractedRec
         })
         .collect();
 
+    let cover_timestamp_seconds = sanitize_cover_timestamp_seconds(
+        parsed
+            .cover_timestamp_seconds
+            .as_ref()
+            .and_then(Value::as_f64),
+    );
+
     Ok(ExtractedRecipe {
         title,
         summary,
@@ -775,6 +813,7 @@ pub fn parse_and_validate_gemini_response(raw_json: &str) -> Result<ExtractedRec
         ingredients,
         steps,
         is_generated_recipe: parsed.is_generated_recipe,
+        cover_timestamp_seconds,
     })
 }
 

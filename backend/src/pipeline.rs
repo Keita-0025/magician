@@ -8,13 +8,14 @@ use tokio::sync::{Notify, Semaphore};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
-use crate::domain::{ExtractedRecipe, RecipeStatus};
+use crate::domain::{validate_cover_image, ExtractedRecipe, RecipeStatus};
 use crate::gemini::{
     AiError, MediaEnrichmentRequest, MediaFetcher, RecipeAiClient, TemporaryMedia,
     TextExtractionRequest,
 };
 use crate::instagram::InstagramMessenger;
 use crate::repository::RecipeRepository;
+use crate::thumbnail::ThumbnailExtractor;
 
 #[derive(Debug, Error)]
 pub enum DispatchError {
@@ -40,13 +41,20 @@ pub trait JobDispatcher: Send + Sync {
     async fn dispatch(&self, job: PipelineJob) -> Result<(), DispatchError>;
 }
 
+struct Stage2Output {
+    extracted: ExtractedRecipe,
+    cover_image: Option<String>,
+}
+
 /// Two-stage Gemini extraction pipeline:
 /// Stage 1 extracts a fast draft from text/caption (`processing` -> `enriching` or `ready`).
-/// Stage 2 fetches temporary media in memory only, enriches via multimodal Gemini, and drops bytes immediately.
+/// Stage 2 fetches temporary media in memory only, enriches via multimodal Gemini, extracts a
+/// best-effort single-frame JPEG cover thumbnail, and drops raw media bytes immediately.
 pub struct RecipePipeline {
     repo: Arc<dyn RecipeRepository>,
     ai: Arc<dyn RecipeAiClient>,
     media_fetcher: Arc<dyn MediaFetcher>,
+    thumbnail_extractor: Arc<dyn ThumbnailExtractor>,
     messenger: Arc<dyn InstagramMessenger>,
     app_base_url: String,
 }
@@ -56,6 +64,7 @@ impl RecipePipeline {
         repo: Arc<dyn RecipeRepository>,
         ai: Arc<dyn RecipeAiClient>,
         media_fetcher: Arc<dyn MediaFetcher>,
+        thumbnail_extractor: Arc<dyn ThumbnailExtractor>,
         messenger: Arc<dyn InstagramMessenger>,
         app_base_url: String,
     ) -> Self {
@@ -63,6 +72,7 @@ impl RecipePipeline {
             repo,
             ai,
             media_fetcher,
+            thumbnail_extractor,
             messenger,
             app_base_url: app_base_url.trim_end_matches('/').to_string(),
         }
@@ -112,6 +122,7 @@ impl RecipePipeline {
                             &job.owner_id,
                             job.recipe_id,
                             extracted.clone(),
+                            None,
                             next_status,
                         )
                         .await
@@ -202,14 +213,26 @@ impl RecipePipeline {
                 .await;
 
             match stage2_result {
-                Ok(enriched) => {
-                    let title = enriched.title.clone();
+                Ok(stage2) => {
+                    let title = stage2.extracted.title.clone();
+                    let safe_cover = stage2.cover_image.and_then(|raw| match validate_cover_image(&raw) {
+                        Ok(valid) => Some(valid),
+                        Err(err) => {
+                            warn!(
+                                recipe_id = %job.recipe_id,
+                                error = %err,
+                                "discarding invalid auto-extracted cover thumbnail before persistence"
+                            );
+                            None
+                        }
+                    });
                     match self
                         .repo
                         .update_extraction(
                             &job.owner_id,
                             job.recipe_id,
-                            enriched,
+                            stage2.extracted,
+                            safe_cover,
                             RecipeStatus::Ready,
                         )
                         .await
@@ -307,7 +330,8 @@ impl RecipePipeline {
     }
 
     /// Runs Stage 2 inside an isolated scope so temporary media bytes are immediately dropped
-    /// as soon as the Gemini API request completes and are never stored on disk or in DB.
+    /// as soon as Gemini enrichment and best-effort thumbnail extraction complete, and raw media
+    /// is never persisted on disk or in DB.
     async fn run_stage2_ephemeral(
         &self,
         inline_media: Option<TemporaryMedia>,
@@ -316,7 +340,7 @@ impl RecipePipeline {
         source_url: Option<String>,
         source_author: Option<String>,
         stage1_draft: Option<ExtractedRecipe>,
-    ) -> Result<ExtractedRecipe, AiError> {
+    ) -> Result<Stage2Output, AiError> {
         let media = match inline_media {
             Some(m) => m,
             None => {
@@ -335,7 +359,19 @@ impl RecipePipeline {
             media,
         };
 
-        let result = self.ai.enrich_with_media(&request).await;
+        let result = match self.ai.enrich_with_media(&request).await {
+            Ok(extracted) => {
+                let cover_image = self
+                    .thumbnail_extractor
+                    .extract_cover_image(&request.media, extracted.cover_timestamp_seconds)
+                    .await;
+                Ok(Stage2Output {
+                    extracted,
+                    cover_image,
+                })
+            }
+            Err(err) => Err(err),
+        };
         drop(request);
         result
     }

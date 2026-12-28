@@ -177,6 +177,8 @@ pub struct ExtractedRecipe {
     pub ingredients: Vec<Ingredient>,
     pub steps: Vec<RecipeStep>,
     pub is_generated_recipe: bool,
+    #[serde(default, skip_serializing)]
+    pub cover_timestamp_seconds: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
