@@ -1,12 +1,16 @@
 use std::fmt;
 use std::str::FromStr;
 
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
+use url::Url;
 use uuid::Uuid;
 
 pub const DEFAULT_SERVINGS: f64 = 2.0;
+pub const MAX_COVER_IMAGE_CHARS: usize = 300_000;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ValidationError {
@@ -20,6 +24,76 @@ pub enum ValidationError {
     InvalidIngredientAmount,
     #[error("invalid recipe status: {0}")]
     InvalidStatus(String),
+    #[error("cover_image must be an https URL or a base64 data URL for image/jpeg, image/png, or image/webp")]
+    InvalidCoverImage,
+    #[error("cover_image must not exceed {MAX_COVER_IMAGE_CHARS} characters")]
+    CoverImageTooLarge,
+}
+
+const ALLOWED_COVER_DATA_PREFIXES: [&str; 3] = [
+    "data:image/jpeg;base64,",
+    "data:image/png;base64,",
+    "data:image/webp;base64,",
+];
+
+/// Validates and normalizes a recipe `cover_image` value.
+///
+/// Accepts only:
+/// - `https://` URLs with a host and no embedded credentials
+/// - `data:image/{jpeg,png,webp};base64,<payload>` URLs with valid non-empty base64 payloads
+pub fn validate_cover_image(raw: &str) -> Result<String, ValidationError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ValidationError::InvalidCoverImage);
+    }
+    if trimmed.chars().count() > MAX_COVER_IMAGE_CHARS {
+        return Err(ValidationError::CoverImageTooLarge);
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(ValidationError::InvalidCoverImage);
+    }
+
+    for prefix in ALLOWED_COVER_DATA_PREFIXES {
+        if trimmed.len() >= prefix.len()
+            && trimmed.is_char_boundary(prefix.len())
+            && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            let payload = &trimmed[prefix.len()..];
+            if payload.is_empty() || payload.chars().any(char::is_whitespace) {
+                return Err(ValidationError::InvalidCoverImage);
+            }
+            let decoded = BASE64_STANDARD
+                .decode(payload)
+                .map_err(|_| ValidationError::InvalidCoverImage)?;
+            if decoded.is_empty() {
+                return Err(ValidationError::InvalidCoverImage);
+            }
+            return Ok(format!("{prefix}{payload}"));
+        }
+    }
+
+    if trimmed.len() >= 8
+        && trimmed.is_char_boundary(8)
+        && trimmed[..8].eq_ignore_ascii_case("https://")
+        && !trimmed[8..].starts_with('/')
+        && !trimmed[8..].starts_with('\\')
+    {
+        if let Ok(parsed) = Url::parse(trimmed) {
+            if parsed.scheme() == "https"
+                && parsed.host_str().is_some()
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+            {
+                let normalized = parsed.to_string();
+                if normalized.chars().count() > MAX_COVER_IMAGE_CHARS {
+                    return Err(ValidationError::CoverImageTooLarge);
+                }
+                return Ok(normalized);
+            }
+        }
+    }
+
+    Err(ValidationError::InvalidCoverImage)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +172,8 @@ pub struct Recipe {
     pub source_author: Option<String>,
     #[serde(skip_serializing, default)]
     pub source_message_id: Option<String>,
+    #[serde(default)]
+    pub cover_image: Option<String>,
     pub is_generated_recipe: bool,
     pub is_favorite: bool,
     pub memo: String,
@@ -136,6 +212,7 @@ impl Recipe {
             source_url,
             source_author,
             source_message_id: None,
+            cover_image: None,
             is_generated_recipe: false,
             is_favorite: false,
             memo: String::new(),
@@ -148,6 +225,11 @@ impl Recipe {
 
     pub fn with_source_message_id(mut self, source_message_id: Option<String>) -> Self {
         self.source_message_id = source_message_id;
+        self
+    }
+
+    pub fn with_cover_image(mut self, cover_image: Option<String>) -> Self {
+        self.cover_image = cover_image;
         self
     }
 }
@@ -189,6 +271,8 @@ pub struct RecipePatch {
     pub ingredients: Option<Vec<Ingredient>>,
     #[serde(default)]
     pub steps: Option<Vec<RecipeStep>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub cover_image: Option<Option<String>>,
     #[serde(default)]
     pub is_favorite: Option<bool>,
     #[serde(default)]
@@ -220,6 +304,9 @@ impl RecipePatch {
                     }
                 }
             }
+        }
+        if let Some(Some(cover_image)) = &self.cover_image {
+            validate_cover_image(cover_image)?;
         }
         Ok(())
     }
@@ -281,6 +368,12 @@ impl RecipePatch {
                     step
                 })
                 .collect();
+        }
+        if let Some(cover_image) = &self.cover_image {
+            recipe.cover_image = match cover_image {
+                Some(raw) => Some(validate_cover_image(raw)?),
+                None => None,
+            };
         }
         if let Some(fav) = self.is_favorite {
             recipe.is_favorite = fav;

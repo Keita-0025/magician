@@ -11,8 +11,8 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::domain::{
-    ExtractedRecipe, Ingredient, Recipe, RecipeFilter, RecipePatch, RecipeStatus, RecipeStep,
-    ValidationError,
+    validate_cover_image, ExtractedRecipe, Ingredient, Recipe, RecipeFilter, RecipePatch,
+    RecipeStatus, RecipeStep, ValidationError,
 };
 
 #[derive(Debug, Error)]
@@ -72,7 +72,7 @@ pub trait RecipeRepository: Send + Sync {
 
 const SELECT_COLUMNS: &str = "\
     id, owner_id, title, summary, servings, cook_time_minutes, tags, \
-    ingredients, steps, source_url, source_author, source_message_id, \
+    ingredients, steps, source_url, source_author, source_message_id, cover_image, \
     is_generated_recipe, is_favorite, memo, status, error_message, created_at, updated_at";
 
 fn cook_time_to_i32(cook_time: Option<u32>) -> Result<Option<i32>, RepoError> {
@@ -81,6 +81,13 @@ fn cook_time_to_i32(cook_time: Option<u32>) -> Result<Option<i32>, RepoError> {
             i32::try_from(v).map_err(|_| RepoError::Validation(ValidationError::InvalidCookTime))
         })
         .transpose()
+}
+
+fn normalize_cover_image(cover_image: Option<&str>) -> Result<Option<String>, RepoError> {
+    cover_image
+        .map(validate_cover_image)
+        .transpose()
+        .map_err(RepoError::Validation)
 }
 
 #[derive(Clone)]
@@ -127,6 +134,7 @@ fn row_to_recipe(row: &PgRow) -> Result<Recipe, RepoError> {
         source_url: row.try_get("source_url")?,
         source_author: row.try_get("source_author")?,
         source_message_id: row.try_get("source_message_id")?,
+        cover_image: row.try_get("cover_image")?,
         is_generated_recipe: row.try_get("is_generated_recipe")?,
         is_favorite: row.try_get("is_favorite")?,
         memo: row.try_get("memo")?,
@@ -162,16 +170,17 @@ fn is_unique_violation(err: &sqlx::Error) -> bool {
 impl RecipeRepository for PgRecipeRepository {
     async fn create(&self, recipe: Recipe) -> Result<Recipe, RepoError> {
         let cook_time = cook_time_to_i32(recipe.cook_time_minutes)?;
+        let cover_image = normalize_cover_image(recipe.cover_image.as_deref())?;
         let sql = format!(
             "INSERT INTO recipes (
                 id, owner_id, title, summary, servings, cook_time_minutes, tags,
-                ingredients, steps, source_url, source_author, source_message_id,
+                ingredients, steps, source_url, source_author, source_message_id, cover_image,
                 is_generated_recipe, is_favorite, memo, status, error_message,
                 created_at, updated_at
             ) VALUES (
                 $1, $2, $3, $4, $5, $6, $7,
-                $8, $9, $10, $11, $12,
-                $13, $14, $15, $16, $17,
+                $8, $9, $10, $11, $12, $13,
+                $14, $15, $16, $17, $18,
                 clock_timestamp(), clock_timestamp()
             ) RETURNING {SELECT_COLUMNS}"
         );
@@ -189,6 +198,7 @@ impl RecipeRepository for PgRecipeRepository {
             .bind(&recipe.source_url)
             .bind(&recipe.source_author)
             .bind(&recipe.source_message_id)
+            .bind(&cover_image)
             .bind(recipe.is_generated_recipe)
             .bind(recipe.is_favorite)
             .bind(&recipe.memo)
@@ -417,8 +427,9 @@ impl RecipeRepository for PgRecipeRepository {
                  tags = $7,
                  ingredients = $8,
                  steps = $9,
-                 is_favorite = $10,
-                 memo = $11,
+                 cover_image = $10,
+                 is_favorite = $11,
+                 memo = $12,
                  updated_at = clock_timestamp()
              WHERE owner_id = $1 AND id = $2
              RETURNING {SELECT_COLUMNS}"
@@ -434,6 +445,7 @@ impl RecipeRepository for PgRecipeRepository {
             .bind(&recipe.tags)
             .bind(Json(&recipe.ingredients))
             .bind(Json(&recipe.steps))
+            .bind(&recipe.cover_image)
             .bind(recipe.is_favorite)
             .bind(&recipe.memo)
             .fetch_one(&mut *tx)
@@ -504,8 +516,9 @@ fn matches_query(recipe: &Recipe, q_lower: &str) -> bool {
 
 #[async_trait]
 impl RecipeRepository for InMemoryRecipeRepository {
-    async fn create(&self, recipe: Recipe) -> Result<Recipe, RepoError> {
+    async fn create(&self, mut recipe: Recipe) -> Result<Recipe, RepoError> {
         cook_time_to_i32(recipe.cook_time_minutes)?;
+        recipe.cover_image = normalize_cover_image(recipe.cover_image.as_deref())?;
         let mut guard = self.records.write().await;
         if let Some(ref mid) = recipe.source_message_id {
             if guard.values().any(|existing| {
