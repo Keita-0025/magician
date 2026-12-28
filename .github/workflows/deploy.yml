@@ -1,0 +1,403 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "backend/**"
+      - "migrations/**"
+      - "frontend/**"
+      - ".github/workflows/deploy.yml"
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Deploy target"
+        type: choice
+        default: all
+        options:
+          - all
+          - backend
+          - frontend
+
+permissions: {}
+
+jobs:
+  changes:
+    name: Detect Deploy Targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      backend: ${{ steps.detect.outputs.backend }}
+      frontend: ${{ steps.detect.outputs.frontend }}
+    steps:
+      - name: Guard main branch
+        env:
+          CURRENT_REF: ${{ github.ref }}
+        run: |
+          if [[ "$CURRENT_REF" != "refs/heads/main" ]]; then
+            echo "::error::Production deploy workflow must run on refs/heads/main (got ${CURRENT_REF})."
+            exit 1
+          fi
+
+      - name: Checkout repository for diff
+        if: github.event_name != 'workflow_dispatch'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine deploy targets
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_TARGET: ${{ inputs.target }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          backend=false
+          frontend=false
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            target="${DISPATCH_TARGET:-all}"
+            case "$target" in
+              all)
+                backend=true
+                frontend=true
+                ;;
+              backend)
+                backend=true
+                ;;
+              frontend)
+                frontend=true
+                ;;
+              *)
+                echo "::error::Unsupported deploy target: ${target}"
+                exit 1
+                ;;
+            esac
+            echo "Manual dispatch (target=${target}) -> backend=${backend}, frontend=${frontend}"
+          elif [[ -z "$BEFORE_SHA" || "$BEFORE_SHA" == "0000000000000000000000000000000000000000" ]] || \
+               ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            echo "::notice::Base commit (${BEFORE_SHA:-empty}) unavailable; enabling both backend and frontend deploy."
+            backend=true
+            frontend=true
+          else
+            changed_files="$(git -c core.quotePath=false diff --no-renames --name-only "$BEFORE_SHA" "$AFTER_SHA")"
+            echo "Changed files between ${BEFORE_SHA} and ${AFTER_SHA}:"
+            printf '%s\n' "$changed_files"
+
+            while IFS= read -r path; do
+              [[ -z "$path" ]] && continue
+              case "$path" in
+                backend/*|migrations/*)
+                  backend=true
+                  ;;
+                frontend/*)
+                  frontend=true
+                  ;;
+                .github/workflows/deploy.yml)
+                  backend=true
+                  frontend=true
+                  ;;
+              esac
+            done <<< "$changed_files"
+          fi
+
+          echo "backend=${backend}" >> "$GITHUB_OUTPUT"
+          echo "frontend=${frontend}" >> "$GITHUB_OUTPUT"
+          echo "Resolved deploy targets -> backend=${backend}, frontend=${frontend}"
+
+  verify-backend:
+    name: Verify Backend (fmt / clippy / test)
+    needs: changes
+    if: needs.changes.outputs.backend == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: magician
+          POSTGRES_PASSWORD: magician
+          POSTGRES_DB: magician
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run tests (including PostgreSQL integration)
+        env:
+          TEST_DATABASE_URL: postgres://magician:magician@localhost:5432/magician
+        run: cargo test
+
+  deploy-backend:
+    name: Deploy Backend (Cloud Run)
+    needs: [changes, verify-backend]
+    if: needs.changes.outputs.backend == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: deploy-backend-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Validate required repository variables
+        id: config
+        env:
+          GCP_WIF_PROVIDER: ${{ vars.GCP_WIF_PROVIDER }}
+          GCP_DEPLOYER_SA: ${{ vars.GCP_DEPLOYER_SA }}
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          CLOUD_RUN_REGION: ${{ vars.CLOUD_RUN_REGION }}
+          CLOUD_RUN_SERVICE: ${{ vars.CLOUD_RUN_SERVICE }}
+          ARTIFACT_REGISTRY_REPO: ${{ vars.ARTIFACT_REGISTRY_REPO }}
+        run: |
+          set -euo pipefail
+          for var_name in \
+            GCP_WIF_PROVIDER \
+            GCP_DEPLOYER_SA \
+            GCP_PROJECT_ID \
+            CLOUD_RUN_REGION \
+            CLOUD_RUN_SERVICE \
+            ARTIFACT_REGISTRY_REPO; do
+            if [[ -z "${!var_name:-}" ]]; then
+              echo "::error::Missing required repository variable: ${var_name}"
+              exit 1
+            fi
+          done
+
+          artifact_registry_repo="${ARTIFACT_REGISTRY_REPO%/}"
+          if [[ ! "$artifact_registry_repo" =~ ^[a-z0-9.-]+/[a-z0-9._-]+/[a-z0-9._-]+$ ]]; then
+            echo "::error::ARTIFACT_REGISTRY_REPO must match <registry-host>/<project>/<repo>."
+            exit 1
+          fi
+          registry_host="${artifact_registry_repo%%/*}"
+
+          echo "artifact_registry_repo=${artifact_registry_repo}" >> "$GITHUB_OUTPUT"
+          echo "registry_host=${registry_host}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (WIF OIDC)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER_SA }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+
+      - name: Configure Docker for Artifact Registry
+        env:
+          REGISTRY_HOST: ${{ steps.config.outputs.registry_host }}
+        run: gcloud auth configure-docker "$REGISTRY_HOST" --quiet
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: backend/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ steps.config.outputs.artifact_registry_repo }}/magician-api:${{ github.sha }}
+            ${{ steps.config.outputs.artifact_registry_repo }}/magician-api:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Deploy image to Cloud Run
+        env:
+          CLOUD_RUN_SERVICE: ${{ vars.CLOUD_RUN_SERVICE }}
+          ARTIFACT_REGISTRY_REPO: ${{ steps.config.outputs.artifact_registry_repo }}
+          CLOUD_RUN_REGION: ${{ vars.CLOUD_RUN_REGION }}
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          gcloud run deploy "$CLOUD_RUN_SERVICE" \
+            --image "${ARTIFACT_REGISTRY_REPO}/magician-api:${IMAGE_TAG}" \
+            --region "$CLOUD_RUN_REGION" \
+            --project "$GCP_PROJECT_ID" \
+            --quiet
+
+      - name: Smoke test GET /api/auth/status
+        env:
+          CLOUD_RUN_SERVICE: ${{ vars.CLOUD_RUN_SERVICE }}
+          CLOUD_RUN_REGION: ${{ vars.CLOUD_RUN_REGION }}
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          FALLBACK_API_BASE_URL: ${{ vars.VITE_API_BASE_URL }}
+        run: |
+          set -euo pipefail
+          service_url="$(gcloud run services describe "$CLOUD_RUN_SERVICE" \
+            --region "$CLOUD_RUN_REGION" \
+            --project "$GCP_PROJECT_ID" \
+            --format='value(status.url)' || true)"
+          if [[ -z "$service_url" && -n "$FALLBACK_API_BASE_URL" ]]; then
+            echo "::notice::Could not read status.url via gcloud; falling back to VITE_API_BASE_URL for smoke test."
+            service_url="$FALLBACK_API_BASE_URL"
+          fi
+          service_url="${service_url%/}"
+
+          if [[ -z "$service_url" ]]; then
+            echo "::error::Could not determine Cloud Run service URL for smoke test."
+            exit 1
+          fi
+
+          status_url="${service_url}/api/auth/status"
+          max_attempts=6
+          for attempt in $(seq 1 "$max_attempts"); do
+            response="$(curl -sS --max-time 15 -w '\n%{http_code}' "$status_url" || true)"
+            http_code="$(printf '%s\n' "$response" | tail -n 1)"
+            body="$(printf '%s\n' "$response" | sed '$d')"
+
+            if [[ "$http_code" == "200" ]]; then
+              if printf '%s' "$body" | jq -e 'type == "object" and has("auth_required") and (.auth_required | type == "boolean")' >/dev/null 2>&1; then
+                auth_required="$(printf '%s' "$body" | jq -r '.auth_required')"
+                echo "Smoke test passed (attempt ${attempt}/${max_attempts}): GET /api/auth/status -> HTTP 200, auth_required=${auth_required}"
+                if [[ "$auth_required" != "true" ]]; then
+                  echo "::warning::GET /api/auth/status returned auth_required=${auth_required}; verify API_AUTH_TOKEN is configured on Cloud Run."
+                fi
+                exit 0
+              fi
+              reason="HTTP 200 but response JSON lacked boolean auth_required"
+            else
+              reason="HTTP ${http_code:-curl_error}"
+            fi
+
+            echo "Attempt ${attempt}/${max_attempts} failed (${reason})."
+            if (( attempt < max_attempts )); then
+              echo "Retrying in 5s..."
+              sleep 5
+            fi
+          done
+
+          echo "::error::Smoke test failed for ${status_url} after ${max_attempts} attempts."
+          exit 1
+
+  deploy-frontend:
+    name: Deploy Frontend (Cloudflare Pages)
+    needs: changes
+    if: needs.changes.outputs.frontend == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: deploy-frontend-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - name: Check Cloudflare Pages secrets
+        id: cf_check
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_PAGES_PROJECT: ${{ vars.CF_PAGES_PROJECT }}
+          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${CLOUDFLARE_API_TOKEN}" && -z "${CLOUDFLARE_ACCOUNT_ID}" ]]; then
+            echo "::notice::Skipping Cloudflare Pages deploy: CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID secrets are not configured."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ -z "${CLOUDFLARE_API_TOKEN}" || -z "${CLOUDFLARE_ACCOUNT_ID}" ]]; then
+            echo "::error::Only one of CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID is set; configure both secrets or leave both unset."
+            exit 1
+          fi
+
+          if [[ -z "${CF_PAGES_PROJECT}" || ! "${CF_PAGES_PROJECT}" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+            echo "::error::CF_PAGES_PROJECT must be a valid Cloudflare Pages project name (lowercase alphanumeric and hyphens)."
+            exit 1
+          fi
+
+          if [[ -z "${VITE_API_BASE_URL}" || ! "${VITE_API_BASE_URL}" =~ ^https?:// ]]; then
+            echo "::error::VITE_API_BASE_URL must be an http(s) URL when Cloudflare deploy is enabled."
+            exit 1
+          fi
+
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        if: steps.cf_check.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        if: steps.cf_check.outputs.enabled == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        if: steps.cf_check.outputs.enabled == 'true'
+        working-directory: frontend
+        run: npm ci
+
+      - name: Type check
+        if: steps.cf_check.outputs.enabled == 'true'
+        working-directory: frontend
+        run: npm run check
+
+      - name: Unit tests
+        if: steps.cf_check.outputs.enabled == 'true'
+        working-directory: frontend
+        run: npm test
+
+      - name: Build production bundle
+        if: steps.cf_check.outputs.enabled == 'true'
+        working-directory: frontend
+        env:
+          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL }}
+        run: npm run build
+
+      - name: Verify no secret identifiers in bundle
+        if: steps.cf_check.outputs.enabled == 'true'
+        working-directory: frontend
+        run: |
+          set -euo pipefail
+          test -d dist
+          if grep -rIoE \
+            'VITE_API_AUTH_TOKEN|API_AUTH_TOKEN|GEMINI_API_KEY|INSTAGRAM_APP_SECRET|INSTAGRAM_VERIFY_TOKEN|INSTAGRAM_ACCESS_TOKEN|CLOUDFLARE_API_TOKEN|DATABASE_URL' \
+            dist; then
+            echo "::error::Secret-like identifier detected in frontend/dist; aborting deploy."
+            exit 1
+          fi
+          echo "Verified frontend/dist contains no secret-like identifiers."
+
+      - name: Deploy to Cloudflare Pages
+        if: steps.cf_check.outputs.enabled == 'true'
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: frontend
+          command: pages deploy dist --project-name=${{ vars.CF_PAGES_PROJECT }} --branch=main

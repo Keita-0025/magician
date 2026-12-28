@@ -30,7 +30,9 @@ Instagram DM で投稿・リールを共有するだけで、AI（Gemini API）�
 ├── scripts/                  # GCP Secret Manager ローテーションスクリプト
 ├── docker-compose.yml        # ローカル開発用 Postgres + Backend
 ├── .env.example              # 環境変数テンプレート（機密値は入れない）
-└── .github/workflows/ci.yml  # Rust & Svelte 5 CI
+└── .github/workflows/
+    ├── ci.yml                # Rust & Svelte 5 CI
+    └── deploy.yml            # Cloud Run / Cloudflare Pages 最小 CD
 ```
 
 ---
@@ -186,6 +188,34 @@ scripts/rotate-secret.sh --secret ig-secret --value-file /path/to/new-ig-secret.
 ```
 
 対応シークレットキー: `api-token`, `gemini-key`, `ig-verify`, `ig-secret`, `ig-token`, `db-url`（`--project` / `--region` / `--service` で対象を上書き可能）。
+
+### 6. GitHub Actions 自動デプロイ（最小 CD）
+
+`.github/workflows/deploy.yml` は `main` への push（対象パス変更時）および手動 `workflow_dispatch`（`all` / `backend` / `frontend` 指定可）で稼働し、Backend・Frontend それぞれの `concurrency`（`cancel-in-progress: false`）で同一ブランチの同時デプロイを直列化します。
+
+- **Backend（Cloud Run）**: `backend/**`・`migrations/**`・`.github/workflows/deploy.yml` 変更時（または手動実行時）に、Rust の `fmt` / `clippy` / Postgres 結合テストを実行し、通過後に GCP Workload Identity Federation（OIDC・静的 JSON キー不要）で Artifact Registry へイメージを push します。`gcloud run deploy --image` でイメージのみ差し替えるため、既存の環境変数・Secret Manager 参照・実行 SA（`magician-api-runner`）・スケーリング設定は維持されます。デプロイ後に `GET /api/auth/status` で HTTP 200 と `auth_required` を疎通確認します。
+- **Frontend（Cloudflare Pages）**: `frontend/**`・`.github/workflows/deploy.yml` 変更時（または手動実行時）に実行されます。`CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID` が両方設定されている場合のみ検証・ビルド（公開変数 `VITE_API_BASE_URL` のみ注入）・`frontend/dist` へのシークレット識別子非混入チェック・Pages デプロイを行います。両方未設定時は notice を出して安全にスキップし、片方のみ設定されている場合は設定ミスとして失敗させます。
+- **Cloudflare Git 連携との併用注意**: 手順 4 の Cloudflare Pages Git 連携を利用している場合は、二重デプロイを避けるため Cloudflare 用 Secrets は未設定のままにしてください。GitHub Actions からの Direct Upload に統一する場合のみ両 Secrets を登録します。
+
+#### 必要な GitHub Repository Variables（非シークレット）
+
+| 変数名 | 用途 |
+| --- | --- |
+| `GCP_WIF_PROVIDER` | GCP Workload Identity Federation プロバイダーのリソース名（`refs/heads/main` 限定） |
+| `GCP_DEPLOYER_SA` | デプロイ用 GCP サービスアカウントのメールアドレス |
+| `GCP_PROJECT_ID` | デプロイ先の GCP プロジェクト ID |
+| `CLOUD_RUN_REGION` | Cloud Run のリージョン（例: `asia-northeast1`） |
+| `CLOUD_RUN_SERVICE` | Cloud Run サービス名（例: `magician-api`） |
+| `ARTIFACT_REGISTRY_REPO` | Artifact Registry リポジトリパス（例: `asia-northeast1-docker.pkg.dev/<project>/<repo>`） |
+| `CF_PAGES_PROJECT` | Cloudflare Pages プロジェクト名（例: `magician`。Cloudflare デプロイ有効時に必須） |
+| `VITE_API_BASE_URL` | フロントエンドビルドに注入する公開 API ベース URL（シークレット不可。Cloudflare デプロイ有効時に必須、Backend 疎通確認のフォールバックにも使用） |
+
+#### 任意の GitHub Repository Secrets（Cloudflare Pages 自動デプロイ有効化時のみ）
+
+| シークレット名 | 用途 |
+| --- | --- |
+| `CLOUDFLARE_API_TOKEN` | Cloudflare Pages デプロイ権限を持つ API トークン |
+| `CLOUDFLARE_ACCOUNT_ID` | 対象 Cloudflare アカウント ID |
 
 ---
 
