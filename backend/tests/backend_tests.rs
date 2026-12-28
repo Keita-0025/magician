@@ -2166,12 +2166,17 @@ async fn postgres_repository_roundtrip_if_configured() {
     let mid = format!("pg-mid-{}", Uuid::new_v4());
 
     let mut r1 = Recipe::new_processing(&owner_a, "PG味噌ラーメン", None, None)
-        .with_source_message_id(Some(mid.clone()));
+        .with_source_message_id(Some(mid.clone()))
+        .with_cover_image(Some("https://example.com/ramen.jpg".to_string()));
     r1.summary = "濃厚味噌スープ".to_string();
     r1.tags = vec!["麺類".to_string(), "夜食".to_string()];
     r1.cook_time_minutes = Some(15);
     r1.status = RecipeStatus::Ready;
     let r1 = pg_repo.create(r1).await.expect("pg create r1");
+    assert_eq!(
+        r1.cover_image.as_deref(),
+        Some("https://example.com/ramen.jpg")
+    );
 
     // mid deduplication: lookup + duplicate insert returns DuplicateSourceMessage.
     assert_eq!(
@@ -2269,7 +2274,7 @@ async fn postgres_repository_roundtrip_if_configured() {
     assert_eq!(by_exact.len(), 1);
     assert_eq!(by_exact[0].id, r2.id);
 
-    // Patch updates recipe & refreshes updated_at with clock_timestamp().
+    // Patch without cover_image preserves existing cover_image & refreshes updated_at with clock_timestamp().
     let patched = pg_repo
         .patch(
             &owner_a,
@@ -2287,7 +2292,77 @@ async fn postgres_repository_roundtrip_if_configured() {
     assert_eq!(patched.title, "特製PG味噌ラーメン");
     assert_eq!(patched.cook_time_minutes, Some(20));
     assert_eq!(patched.memo, "バター追加");
+    assert_eq!(
+        patched.cover_image.as_deref(),
+        Some("https://example.com/ramen.jpg")
+    );
     assert!(patched.updated_at >= r1.updated_at);
+
+    // Patch cover_image with a valid data URL, then clear with null (Some(None)).
+    let sample_jpeg_data_url = format!(
+        "data:image/jpeg;base64,{}",
+        BASE64_STANDARD.encode(b"\xff\xd8\xff\xe0test-jpeg")
+    );
+    let patched_img = pg_repo
+        .patch(
+            &owner_a,
+            r1.id,
+            RecipePatch {
+                cover_image: Some(Some(sample_jpeg_data_url.clone())),
+                ..RecipePatch::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        patched_img.cover_image.as_deref(),
+        Some(sample_jpeg_data_url.as_str())
+    );
+
+    let cleared_img = pg_repo
+        .patch(
+            &owner_a,
+            r1.id,
+            RecipePatch {
+                cover_image: Some(None),
+                ..RecipePatch::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cleared_img.cover_image, None);
+    let reloaded_r1 = pg_repo.get(&owner_a, r1.id).await.unwrap().unwrap();
+    assert_eq!(reloaded_r1.cover_image, None);
+
+    // Setting cover_image on r2 and running update_extraction preserves cover_image in Postgres.
+    pg_repo
+        .patch(
+            &owner_a,
+            r2.id,
+            RecipePatch {
+                cover_image: Some(Some(sample_jpeg_data_url.clone())),
+                ..RecipePatch::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let extracted_r2 = pg_repo
+        .update_extraction(
+            &owner_a,
+            r2.id,
+            sample_extracted("PGガーリック炒飯・抽出済", false),
+            RecipeStatus::Ready,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        extracted_r2.cover_image.as_deref(),
+        Some(sample_jpeg_data_url.as_str())
+    );
 
     // Cross-owner delete returns false; owner delete removes rows cleanly.
     assert!(!pg_repo.delete(&owner_a, r_b.id).await.unwrap());
@@ -2295,4 +2370,287 @@ async fn postgres_repository_roundtrip_if_configured() {
     assert!(pg_repo.delete(&owner_a, r2.id).await.unwrap());
     assert!(pg_repo.delete(&owner_b, r_b.id).await.unwrap());
     assert!(pg_repo.get(&owner_a, r1.id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn cover_image_validation_patch_and_ingest_lifecycle() {
+    let (app, repo, _dispatcher) = make_test_app();
+
+    let valid_jpeg = format!(
+        "data:image/jpeg;base64,{}",
+        BASE64_STANDARD.encode(b"\xff\xd8\xff\xe0jpeg-bytes")
+    );
+    let valid_png = format!(
+        "data:image/png;base64,{}",
+        BASE64_STANDARD.encode(b"\x89PNG\r\n\x1a\npng-bytes")
+    );
+    let valid_webp = format!(
+        "data:image/webp;base64,{}",
+        BASE64_STANDARD.encode(b"RIFF\x00\x00\x00\x00WEBP")
+    );
+
+    // Exact 300,000-byte boundary succeeds; 300,001 fails.
+    let prefix = "https://cdn.example.com/";
+    let exact_max_url = format!("{prefix}{}", "a".repeat(300_000 - prefix.len()));
+    assert_eq!(exact_max_url.len(), 300_000);
+    assert!(magician_backend::domain::validate_cover_image(&exact_max_url).is_ok());
+    let over_max_url = format!("{exact_max_url}a");
+    assert!(magician_backend::domain::validate_cover_image(&over_max_url).is_err());
+
+    // Uppercase data URL prefix and HTTPS scheme normalize cleanly.
+    let upper_jpeg = format!(
+        "DATA:IMAGE/JPEG;BASE64,{}",
+        BASE64_STANDARD.encode(b"\xff\xd8\xff\xe0jpeg-bytes")
+    );
+    assert_eq!(
+        magician_backend::domain::validate_cover_image(&upper_jpeg).unwrap(),
+        valid_jpeg
+    );
+    assert_eq!(
+        magician_backend::domain::validate_cover_image("HTTPS://CDN.EXAMPLE.COM/Dish.jpg").unwrap(),
+        "https://cdn.example.com/Dish.jpg"
+    );
+
+    // Manual ingest accepts valid cover_image and persists it.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/recipes/ingest")
+                .header("content-type", "application/json")
+                .header("x-owner-id", "alice")
+                .body(Body::from(
+                    json!({
+                        "caption": "カバー写真付き唐揚げ",
+                        "cover_image": valid_jpeg
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let created_body = read_json(resp).await;
+    let recipe_id = Uuid::parse_str(created_body["id"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        created_body["cover_image"].as_str(),
+        Some(valid_jpeg.as_str())
+    );
+
+    // Extraction update preserves cover_image.
+    let updated_after_extract = repo
+        .update_extraction(
+            "alice",
+            recipe_id,
+            sample_extracted("サクサク唐揚げ", false),
+            RecipeStatus::Ready,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        updated_after_extract.cover_image.as_deref(),
+        Some(valid_jpeg.as_str())
+    );
+
+    // PATCH omitting cover_image leaves it unchanged.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::patch(format!("/api/recipes/{recipe_id}"))
+                .header("content-type", "application/json")
+                .header("x-owner-id", "alice")
+                .body(Body::from(json!({ "memo": "レモンを添える" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = read_json(resp).await;
+    assert_eq!(body["cover_image"].as_str(), Some(valid_jpeg.as_str()));
+    assert_eq!(body["memo"], "レモンを添える");
+
+    // PATCH accepts PNG, WebP, and https:// URLs.
+    for candidate in [
+        valid_png.as_str(),
+        valid_webp.as_str(),
+        "https://cdn.example.com/dishes/karaage.jpg",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::patch(format!("/api/recipes/{recipe_id}"))
+                    .header("content-type", "application/json")
+                    .header("x-owner-id", "alice")
+                    .body(Body::from(json!({ "cover_image": candidate }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "expected ok for {candidate}");
+        let body = read_json(resp).await;
+        assert_eq!(body["cover_image"].as_str(), Some(candidate));
+    }
+
+    // PATCH with explicit null clears cover_image.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::patch(format!("/api/recipes/{recipe_id}"))
+                .header("content-type", "application/json")
+                .header("x-owner-id", "alice")
+                .body(Body::from(json!({ "cover_image": null }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = read_json(resp).await;
+    assert!(body["cover_image"].is_null());
+
+    // Reject dangerous schemes, userinfo URLs, non-standard https:, spoofed magic bytes, and oversize strings.
+    let oversized_payload = "A".repeat(300_000);
+    let oversized_cover = format!("data:image/jpeg;base64,{oversized_payload}");
+    let invalid_cases = vec![
+        "http://example.com/insecure.jpg".to_string(),
+        "https://user:pass@example.com/photo.jpg".to_string(),
+        "https:example.com/photo.jpg".to_string(),
+        "https://example.com/photo.jpg\n".to_string(),
+        "https://example.com/with space.jpg".to_string(),
+        "javascript:alert(1)".to_string(),
+        format!(
+            "data:image/svg+xml;base64,{}",
+            BASE64_STANDARD.encode(b"<svg xmlns='http://www.w3.org/2000/svg'/>")
+        ),
+        format!(
+            "data:image/jpeg;base64,{}",
+            BASE64_STANDARD.encode(b"<svg xmlns='http://www.w3.org/2000/svg'/>")
+        ),
+        "data:image/gif;base64,R0lGODlhAQABAAAAACw=".to_string(),
+        "data:image/jpeg;base64,!!!not-base64!!!".to_string(),
+        "data:image/jpeg;base64,".to_string(),
+        "".to_string(),
+        oversized_cover,
+    ];
+
+    for bad in &invalid_cases {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::patch(format!("/api/recipes/{recipe_id}"))
+                    .header("content-type", "application/json")
+                    .header("x-owner-id", "alice")
+                    .body(Body::from(json!({ "cover_image": bad }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "PATCH should reject invalid cover_image: {bad}"
+        );
+    }
+
+    // Repository create directly rejects invalid cover_image as well.
+    let bad_recipe = Recipe::new_processing("alice", "不正画像", None, None)
+        .with_cover_image(Some("javascript:alert(1)".to_string()));
+    assert!(matches!(
+        repo.create(bad_recipe).await,
+        Err(RepoError::Validation(
+            magician_backend::domain::ValidationError::InvalidCoverImage
+        ))
+    ));
+
+    // Manual ingest also rejects SVG and explicit empty string cover_image.
+    for bad_ingest_cover in ["data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=", ""] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/recipes/ingest")
+                    .header("content-type", "application/json")
+                    .header("x-owner-id", "alice")
+                    .body(Body::from(
+                        json!({
+                            "caption": "危険な画像テスト",
+                            "cover_image": bad_ingest_cover
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
+async fn instagram_webhook_never_persists_cover_image() {
+    let (app, repo, dispatcher) = make_test_app();
+
+    let payload = json!({
+        "object": "instagram",
+        "entry": [{
+            "messaging": [{
+                "sender": { "id": "ig_sender_cover_check" },
+                "message": {
+                    "mid": "m_cover_policy_1",
+                    "text": "美味しそうなパスタ",
+                    "attachments": [{
+                        "type": "image",
+                        "payload": {
+                            "url": "https://scontent.cdninstagram.com/v/dish_photo.jpg"
+                        }
+                    }]
+                }
+            }]
+        }]
+    });
+    let raw_bytes = serde_json::to_vec(&payload).unwrap();
+    let sig = sign_body("test-app-secret", &raw_bytes);
+
+    let resp = app
+        .oneshot(
+            Request::post("/api/webhook/instagram")
+                .header("content-type", "application/json")
+                .header("x-hub-signature-256", &sig)
+                .body(Body::from(raw_bytes))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let list = repo
+        .list("default", &RecipeFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].cover_image, None);
+
+    // Run the full Stage 1 + Stage 2 pipeline on the queued webhook job and verify cover_image remains None.
+    let job = dispatcher.jobs.lock().unwrap().pop().unwrap();
+    let ai = Arc::new(MockAiClient::new(
+        Some(Ok(sample_extracted("仮パスタ", false))),
+        Some(Ok(sample_extracted("完成パスタ", false))),
+    ));
+    let fetcher = Arc::new(MockMediaFetcher::ok(
+        b"\xff\xd8\xff\xe0ephemeral-ig-image".to_vec(),
+        "image/jpeg",
+    ));
+    let messenger = Arc::new(RecordingMessenger::default());
+    let pipeline = RecipePipeline::new(
+        repo.clone(),
+        ai,
+        fetcher,
+        messenger,
+        "https://magician.example.com".to_string(),
+    );
+    pipeline.execute(job).await;
+
+    let final_recipe = repo.get("default", list[0].id).await.unwrap().unwrap();
+    assert_eq!(final_recipe.status, RecipeStatus::Ready);
+    assert_eq!(final_recipe.title, "完成パスタ");
+    assert_eq!(final_recipe.cover_image, None);
 }

@@ -8,17 +8,20 @@ import {
 } from './api';
 import { DEMO_RECIPES, createDemoRecipeFromIngest } from './demoData';
 import { extractTags, filterRecipes } from './filter';
+import { getSafeCoverImage } from './imageCompress';
 import {
   cloneRecipe,
   createStorage,
   normalizeChecklist,
   type RecipeStorage,
 } from './storage';
-import type {
-  IngestRecipeRequest,
-  Recipe,
-  RecipeChecklistState,
-  TagCount,
+import {
+  MAX_COOK_TIME_MINUTES,
+  type IngestRecipeRequest,
+  type Recipe,
+  type RecipeChecklistState,
+  type TagCount,
+  type UpdateRecipeRequest,
 } from './types';
 
 export type SyncState = 'idle' | 'syncing' | 'online' | 'demo' | 'offline';
@@ -110,9 +113,16 @@ export class RecipeStore {
   private syncingPromise: Promise<void> | null = null;
   private detailRequestSeq = 0;
   private checklistRequestSeq = 0;
+  private recipeMutationSeq = new Map<string, number>();
 
   constructor(storage: RecipeStorage = createStorage()) {
     this.storage = storage;
+  }
+
+  private bumpMutationSeq(id: string): number {
+    const next = (this.recipeMutationSeq.get(id) ?? 0) + 1;
+    this.recipeMutationSeq.set(id, next);
+    return next;
   }
 
   async init(): Promise<void> {
@@ -338,6 +348,7 @@ export class RecipeStore {
     const target = this.recipes.find((r) => r.id === id);
     if (!target) return;
 
+    const seq = this.bumpMutationSeq(id);
     const plainTarget = toPlainRecipe(target);
     const nextFavorite = !plainTarget.is_favorite;
     const optimistic: Recipe = {
@@ -354,10 +365,14 @@ export class RecipeStore {
     if (this.syncState === 'online') {
       try {
         const saved = cloneRecipe(await apiUpdateRecipe(id, { is_favorite: nextFavorite }));
-        this.recipes = mergeRecipeList(stripDemoRecipes(this.recipes), [saved]);
-        await this.storage.upsertRecipe(saved);
+        if (this.recipeMutationSeq.get(id) === seq) {
+          this.recipes = mergeRecipeList(stripDemoRecipes(this.recipes), [saved]);
+          await this.storage.upsertRecipe(saved);
+        }
       } catch {
-        this.showToast('通信できなかったため端末内にのみ保存しました');
+        if (this.recipeMutationSeq.get(id) === seq) {
+          this.showToast('通信できなかったため端末内にのみ保存しました');
+        }
       }
     }
   }
@@ -366,6 +381,7 @@ export class RecipeStore {
     const target = this.recipes.find((r) => r.id === id);
     if (!target) return false;
 
+    const seq = this.bumpMutationSeq(id);
     const plainTarget = toPlainRecipe(target);
     const optimistic: Recipe = {
       ...plainTarget,
@@ -381,13 +397,168 @@ export class RecipeStore {
     if (this.syncState === 'online') {
       try {
         const saved = cloneRecipe(await apiUpdateRecipe(id, { memo }));
-        this.recipes = mergeRecipeList(stripDemoRecipes(this.recipes), [saved]);
-        await this.storage.upsertRecipe(saved);
+        if (this.recipeMutationSeq.get(id) === seq) {
+          this.recipes = mergeRecipeList(stripDemoRecipes(this.recipes), [saved]);
+          await this.storage.upsertRecipe(saved);
+        }
       } catch {
-        this.showToast('メモを端末内に保存しました（オフライン）');
+        if (this.recipeMutationSeq.get(id) === seq) {
+          this.showToast('メモを端末内に保存しました（オフライン）');
+        }
       }
     }
     return true;
+  }
+
+  async updateRecipe(id: string, patch: UpdateRecipeRequest): Promise<Recipe> {
+    const target = this.recipes.find((r) => r.id === id);
+    if (!target) {
+      throw new Error('対象のレシピが見つかりません');
+    }
+
+    if (patch.title !== undefined && patch.title.trim().length === 0) {
+      throw new Error('料理名を入力してください');
+    }
+    if (patch.servings !== undefined && (!Number.isFinite(patch.servings) || patch.servings <= 0)) {
+      throw new Error('人数は0より大きい数値を入力してください');
+    }
+    if (
+      patch.cook_time_minutes !== undefined &&
+      patch.cook_time_minutes !== null &&
+      (!Number.isInteger(patch.cook_time_minutes) ||
+        patch.cook_time_minutes < 0 ||
+        patch.cook_time_minutes > MAX_COOK_TIME_MINUTES)
+    ) {
+      throw new Error('調理時間は0以上の有効な整数（分）で入力してください');
+    }
+    let validatedCoverImage: string | null | undefined = undefined;
+    if (patch.cover_image !== undefined) {
+      if (patch.cover_image === null) {
+        validatedCoverImage = null;
+      } else {
+        const safe = getSafeCoverImage(patch.cover_image);
+        if (!safe) {
+          throw new Error('カバー写真の形式またはサイズが不正です');
+        }
+        validatedCoverImage = safe;
+      }
+    }
+
+    const previous = toPlainRecipe(target);
+    const isDemo = this.syncState === 'demo' || previous.owner_id === DEMO_OWNER_ID;
+    if (!isDemo && this.syncState === 'offline') {
+      throw new Error(
+        'オフライン中はレシピをサーバーへ保存できません。接続が戻ってから再度お試しください。',
+      );
+    }
+
+    const seq = this.bumpMutationSeq(id);
+    const normalizedTags =
+      patch.tags !== undefined
+        ? Array.from(new Set(patch.tags.map((t) => t.trim()).filter(Boolean)))
+        : previous.tags;
+    const normalizedIngredients =
+      patch.ingredients !== undefined
+        ? patch.ingredients
+            .map((ing) => ({
+              name: ing.name.trim(),
+              amount: ing.amount,
+              unit: ing.unit.trim(),
+              note: ing.note?.trim() || null,
+              group: ing.group?.trim() || null,
+            }))
+            .filter((ing) => ing.name.length > 0)
+        : previous.ingredients;
+    const normalizedSteps =
+      patch.steps !== undefined
+        ? patch.steps
+            .map((step) => ({
+              order: 0,
+              instruction: step.instruction.trim(),
+              tip: step.tip?.trim() || null,
+            }))
+            .filter((step) => step.instruction.length > 0)
+            .map((step, idx) => ({ ...step, order: idx + 1 }))
+        : previous.steps;
+
+    const cleanPatch: UpdateRecipeRequest = {
+      ...patch,
+      ...(patch.title !== undefined ? { title: patch.title.trim() } : {}),
+      ...(patch.summary !== undefined ? { summary: patch.summary.trim() } : {}),
+      ...(patch.tags !== undefined ? { tags: normalizedTags } : {}),
+      ...(patch.ingredients !== undefined ? { ingredients: normalizedIngredients } : {}),
+      ...(patch.steps !== undefined ? { steps: normalizedSteps } : {}),
+      ...(validatedCoverImage !== undefined ? { cover_image: validatedCoverImage } : {}),
+    };
+
+    const optimistic: Recipe = cloneRecipe({
+      ...previous,
+      title: cleanPatch.title ?? previous.title,
+      summary: cleanPatch.summary ?? previous.summary,
+      servings: cleanPatch.servings ?? previous.servings,
+      cook_time_minutes:
+        cleanPatch.cook_time_minutes !== undefined
+          ? cleanPatch.cook_time_minutes
+          : previous.cook_time_minutes,
+      tags: normalizedTags,
+      ingredients: normalizedIngredients,
+      steps: normalizedSteps,
+      is_favorite: cleanPatch.is_favorite ?? previous.is_favorite,
+      memo: cleanPatch.memo ?? previous.memo,
+      cover_image:
+        validatedCoverImage !== undefined ? validatedCoverImage : previous.cover_image,
+      updated_at: new Date().toISOString(),
+    });
+
+    this.recipes = mergeRecipeList(this.recipes, [optimistic]);
+
+    const resetEditedChecklists = async () => {
+      if (patch.ingredients !== undefined) {
+        await this.resetIngredientChecks(id);
+      }
+      if (patch.steps !== undefined) {
+        await this.resetStepCompletes(id);
+      }
+    };
+
+    if (isDemo) {
+      await resetEditedChecklists();
+      this.showToast('レシピを保存しました');
+      return optimistic;
+    }
+
+    await this.storage.upsertRecipe(optimistic);
+
+    try {
+      const saved = cloneRecipe(await apiUpdateRecipe(id, cleanPatch));
+      if (this.recipeMutationSeq.get(id) === seq) {
+        const nonDemo = stripDemoRecipes(this.recipes).map(toPlainRecipe);
+        this.recipes = mergeRecipeList(nonDemo, [saved]);
+        await this.storage.upsertRecipe(saved);
+        await resetEditedChecklists();
+        this.syncState = 'online';
+        this.updatePolling();
+        this.showToast('レシピを保存しました');
+      }
+      return saved;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        this.bumpMutationSeq(id);
+        this.recipes = this.recipes.filter((r) => r.id !== id);
+        await this.storage.deleteRecipe(id);
+        if (this.selectedRecipeId === id) {
+          this.navigateToList();
+        }
+        this.updatePolling();
+        this.showToast('このレシピはすでに削除されています');
+      } else if (this.recipeMutationSeq.get(id) === seq) {
+        const currentWithoutId = this.recipes.filter((r) => r.id !== id).map(toPlainRecipe);
+        this.recipes = mergeRecipeList(currentWithoutId, [previous]);
+        await this.storage.upsertRecipe(previous);
+        this.showToast('レシピの保存に失敗しました');
+      }
+      throw err;
+    }
   }
 
   async removeRecipe(id: string): Promise<void> {
@@ -403,6 +574,7 @@ export class RecipeStore {
       }
     }
 
+    this.bumpMutationSeq(id);
     this.recipes = this.recipes.filter((r) => r.id !== id);
     await this.storage.deleteRecipe(id);
     if (this.selectedRecipeId === id) {

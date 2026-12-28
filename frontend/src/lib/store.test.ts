@@ -307,4 +307,279 @@ describe('RecipeStore', () => {
 
     store.destroy();
   });
+
+  it('optimistically updates recipe in memory and IndexedDB, then reconciles with PATCH response', async () => {
+    const storage = createStructuredCloneEnforcingStorage();
+    const initial = makeRealRecipe({
+      id: 'edit-1',
+      title: '元のタイトル',
+      cover_image: null,
+    });
+
+    let resolvePatch: ((res: Response) => void) | null = null;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string, init?: RequestInit) => {
+        if (input === '/api/recipes' && init?.method === 'GET') {
+          return Promise.resolve(
+            jsonResponse({ recipes: [initial], server_time: '2026-12-27T12:00:00Z' }),
+          );
+        }
+        if (input === '/api/recipes/edit-1' && init?.method === 'PATCH') {
+          return new Promise<Response>((resolve) => {
+            resolvePatch = resolve;
+          });
+        }
+        return Promise.resolve(jsonResponse({}, 404));
+      }),
+    );
+
+    const store = new RecipeStore(storage);
+    await store.init();
+
+    const cover = 'data:image/jpeg;base64,AAAA';
+    const updatePromise = store.updateRecipe('edit-1', {
+      title: '  更新後タイトル  ',
+      servings: 3,
+      cook_time_minutes: null,
+      cover_image: cover,
+      steps: [
+        { order: 9, instruction: '手順1', tip: null },
+        { order: 2, instruction: '   ', tip: null },
+        { order: 5, instruction: '手順2', tip: '弱火で' },
+      ],
+    });
+
+    // Optimistic state is visible immediately before server responds.
+    expect(store.recipes[0].title).toBe('更新後タイトル');
+    expect(store.recipes[0].cover_image).toBe(cover);
+    expect(store.recipes[0].steps).toEqual([
+      { order: 1, instruction: '手順1', tip: null },
+      { order: 2, instruction: '手順2', tip: '弱火で' },
+    ]);
+    await vi.waitFor(async () => {
+      expect((await storage.getRecipe('edit-1'))?.title).toBe('更新後タイトル');
+    });
+
+    resolvePatch!(
+      jsonResponse({
+        ...initial,
+        title: '更新後タイトル',
+        servings: 3,
+        cook_time_minutes: null,
+        cover_image: cover,
+        steps: [
+          { order: 1, instruction: '手順1', tip: null },
+          { order: 2, instruction: '手順2', tip: '弱火で' },
+        ],
+        updated_at: '2026-12-27T12:10:00Z',
+      }),
+    );
+
+    const saved = await updatePromise;
+    expect(saved.updated_at).toBe('2026-12-27T12:10:00Z');
+    expect(store.recipes[0].cover_image).toBe(cover);
+    expect((await storage.getRecipe('edit-1'))?.cover_image).toBe(cover);
+
+    store.destroy();
+  });
+
+  it('rolls back memory and IndexedDB and notifies user when PATCH fails', async () => {
+    const storage = createStructuredCloneEnforcingStorage();
+    const initial = makeRealRecipe({
+      id: 'edit-fail',
+      title: '元のレシピ名',
+      cover_image: 'https://example.com/original.jpg',
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string, init?: RequestInit) => {
+        if (input === '/api/recipes' && init?.method === 'GET') {
+          return jsonResponse({ recipes: [initial], server_time: '2026-12-27T12:00:00Z' });
+        }
+        if (input === '/api/recipes/edit-fail' && init?.method === 'PATCH') {
+          return new Response('validation failed', { status: 400 });
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    const store = new RecipeStore(storage);
+    await store.init();
+
+    await expect(
+      store.updateRecipe('edit-fail', {
+        title: '失敗する変更',
+        cover_image: null,
+      }),
+    ).rejects.toThrow();
+
+    expect(store.recipes[0].title).toBe('元のレシピ名');
+    expect(store.recipes[0].cover_image).toBe('https://example.com/original.jpg');
+    const persisted = await storage.getRecipe('edit-fail');
+    expect(persisted?.title).toBe('元のレシピ名');
+    expect(persisted?.cover_image).toBe('https://example.com/original.jpg');
+    expect(store.toastMessage).toBe('レシピの保存に失敗しました');
+
+    store.destroy();
+  });
+
+  it('applies updateRecipe locally without writing to IndexedDB in demo mode', async () => {
+    const storage = createStructuredCloneEnforcingStorage();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new TypeError('offline');
+      }),
+    );
+
+    const store = new RecipeStore(storage);
+    await store.init();
+    expect(store.syncState).toBe('demo');
+
+    const targetId = store.recipes[0].id;
+    const updated = await store.updateRecipe(targetId, {
+      title: 'デモ編集済みタイトル',
+      cover_image: 'data:image/jpeg;base64,AAAA',
+    });
+
+    expect(updated.title).toBe('デモ編集済みタイトル');
+    expect(store.recipes.find((r) => r.id === targetId)?.cover_image).toBe(
+      'data:image/jpeg;base64,AAAA',
+    );
+    expect(await storage.getAllRecipes()).toEqual([]);
+
+    store.destroy();
+  });
+
+  it('rejects invalid cover_image and overflow cook_time_minutes before mutating state', async () => {
+    const storage = createStructuredCloneEnforcingStorage();
+    const initial = makeRealRecipe({ id: 'val-1', cover_image: null });
+    const mockFetch = vi.fn(async (input: string) => {
+      if (input === '/api/recipes') {
+        return jsonResponse({ recipes: [initial], server_time: '2026-12-27T12:00:00Z' });
+      }
+      return jsonResponse({}, 500);
+    });
+    vi.stubGlobal('fetch', mockFetch);
+
+    const store = new RecipeStore(storage);
+    await store.init();
+
+    await expect(
+      store.updateRecipe('val-1', { cover_image: 'data:image/svg+xml;base64,PHN2Zz4=' }),
+    ).rejects.toThrow('カバー写真の形式またはサイズが不正です');
+    await expect(
+      store.updateRecipe('val-1', { cook_time_minutes: 2_147_483_648 }),
+    ).rejects.toThrow('調理時間は0以上の有効な整数（分）で入力してください');
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+
+    store.destroy();
+  });
+
+  it('blocks updateRecipe when offline, purges on 404, guards concurrent updates, and resets edited checklists', async () => {
+    const storage = createStructuredCloneEnforcingStorage();
+    const cached = makeRealRecipe({
+      id: 'off-1',
+      title: 'キャッシュ済',
+      cover_image: 'https://example.com/keep.jpg',
+    });
+    await storage.upsertRecipe(cached);
+    await storage.setLastSyncedAt('2026-12-27T09:00:00Z');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new TypeError('offline');
+      }),
+    );
+
+    const offlineStore = new RecipeStore(storage);
+    await offlineStore.init();
+    expect(offlineStore.syncState).toBe('offline');
+    await expect(offlineStore.updateRecipe('off-1', { title: '変更不可' })).rejects.toThrow(
+      'オフライン中はレシピをサーバーへ保存できません',
+    );
+    expect(offlineStore.recipes[0].title).toBe('キャッシュ済');
+    offlineStore.destroy();
+
+    // Online: verify 404 purge, omitted cover_image preservation, concurrent rollback guard, and checklist reset.
+    const storage2 = createStructuredCloneEnforcingStorage();
+    const r1 = makeRealRecipe({
+      id: 'conc-1',
+      title: '初期タイトル',
+      cover_image: 'https://example.com/keep.jpg',
+    });
+    const rGone = makeRealRecipe({ id: 'gone-1', title: '削除済レシピ' });
+
+    let rejectFirstPatch: ((err: Error) => void) | null = null;
+    let capturedBody: Record<string, unknown> | null = null;
+    let patchCount = 0;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string, init?: RequestInit) => {
+        if (input === '/api/recipes' && init?.method === 'GET') {
+          return Promise.resolve(
+            jsonResponse({ recipes: [r1, rGone], server_time: '2026-12-27T12:00:00Z' }),
+          );
+        }
+        if (input === '/api/recipes/gone-1' && init?.method === 'PATCH') {
+          return Promise.resolve(new Response('not found', { status: 404 }));
+        }
+        if (input === '/api/recipes/conc-1' && init?.method === 'PATCH') {
+          patchCount += 1;
+          const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+          if (patchCount === 1) {
+            return new Promise<Response>((_resolve, reject) => {
+              rejectFirstPatch = reject;
+            });
+          }
+          capturedBody = body;
+          return Promise.resolve(
+            jsonResponse({
+              ...r1,
+              ...body,
+              updated_at: '2026-12-27T12:20:00Z',
+            }),
+          );
+        }
+        return Promise.resolve(jsonResponse({}, 404));
+      }),
+    );
+
+    const store = new RecipeStore(storage2);
+    await store.init();
+    store.navigateToRecipe('conc-1');
+    await store.toggleIngredientCheck('conc-1', 0);
+    await store.toggleStepComplete('conc-1', 1);
+
+    // First update hangs, second update succeeds with omitted cover_image and edited steps.
+    const first = store.updateRecipe('conc-1', { title: '失敗する先行更新' });
+    const second = await store.updateRecipe('conc-1', {
+      title: '成功した後続更新',
+      steps: [{ order: 1, instruction: '新しい手順', tip: null }],
+    });
+    expect(second.title).toBe('成功した後続更新');
+    expect(capturedBody).not.toBeNull();
+    expect('cover_image' in capturedBody!).toBe(false);
+    expect(store.recipes.find((r) => r.id === 'conc-1')?.cover_image).toBe(
+      'https://example.com/keep.jpg',
+    );
+    expect(store.checklist.completedSteps).toEqual([]);
+    expect(store.checklist.checkedIngredients).toEqual([0]);
+
+    // When first update finally fails, it must NOT roll back the newer succeeded update.
+    rejectFirstPatch!(new Error('late failure'));
+    await expect(first).rejects.toThrow('late failure');
+    expect(store.recipes.find((r) => r.id === 'conc-1')?.title).toBe('成功した後続更新');
+
+    // 404 response purges recipe instead of resurrecting previous state.
+    await expect(store.updateRecipe('gone-1', { title: '更新' })).rejects.toThrow();
+    expect(store.recipes.some((r) => r.id === 'gone-1')).toBe(false);
+    expect(await storage2.getRecipe('gone-1')).toBeNull();
+
+    store.destroy();
+  });
 });

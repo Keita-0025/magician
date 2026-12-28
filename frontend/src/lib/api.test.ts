@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ApiError, buildHeaders, fetchRecipe, fetchRecipes } from './api';
+import {
+  ApiError,
+  buildHeaders,
+  fetchRecipe,
+  fetchRecipes,
+  ingestRecipe,
+  updateRecipe,
+} from './api';
 
 describe('api', () => {
   afterEach(() => {
@@ -54,5 +61,38 @@ describe('api', () => {
       status: 404,
     });
     await expect(fetchRecipe('missing-id')).rejects.toBeInstanceOf(ApiError);
+  });
+
+  it('sends cover_image in ingestRecipe and explicit null cover_image in updateRecipe', async () => {
+    const mockFetch = vi.fn(async () =>
+      new Response(JSON.stringify({ id: 'r-1', cover_image: null }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    vi.stubGlobal('fetch', mockFetch);
+
+    const cover = 'data:image/jpeg;base64,AAAA';
+    await ingestRecipe({
+      caption: '特製ハンバーグ',
+      image_base64: 'AAAA',
+      image_mime_type: 'image/jpeg',
+      cover_image: cover,
+    });
+    await updateRecipe('r-1', { title: 'ハンバーグ改', cover_image: null });
+
+    const calls = mockFetch.mock.calls as unknown as Array<[string, RequestInit]>;
+    expect(calls).toHaveLength(2);
+    expect(calls[0][0]).toBe('/api/recipes/ingest');
+    expect(JSON.parse(String(calls[0][1].body))).toMatchObject({
+      caption: '特製ハンバーグ',
+      cover_image: cover,
+    });
+    expect(calls[1][0]).toBe('/api/recipes/r-1');
+    expect(calls[1][1].method).toBe('PATCH');
+    expect(JSON.parse(String(calls[1][1].body))).toEqual({
+      title: 'ハンバーグ改',
+      cover_image: null,
+    });
   });
 });

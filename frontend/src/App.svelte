@@ -2,10 +2,43 @@
   import { onDestroy, onMount } from 'svelte';
   import IngestModal from './components/IngestModal.svelte';
   import RecipeDetail from './components/RecipeDetail.svelte';
+  import RecipeEditor from './components/RecipeEditor.svelte';
   import RecipeList from './components/RecipeList.svelte';
   import { recipeStore } from './lib/store.svelte';
 
   let ingestOpen = $state(false);
+  let editingRecipeId = $state<string | null>(null);
+
+  $effect(() => {
+    const selectedId = recipeStore.selectedRecipeId;
+    if (!selectedId || (editingRecipeId && editingRecipeId !== selectedId)) {
+      editingRecipeId = null;
+    }
+  });
+
+  const isEditing = $derived(
+    Boolean(
+      editingRecipeId &&
+        recipeStore.selectedRecipe &&
+        editingRecipeId === recipeStore.selectedRecipe.id,
+    ),
+  );
+
+  function scrollTopInstant(): void {
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+    }
+  }
+
+  function enterEditMode(id: string): void {
+    editingRecipeId = id;
+    scrollTopInstant();
+  }
+
+  function exitEditMode(): void {
+    editingRecipeId = null;
+    scrollTopInstant();
+  }
 
   onMount(() => {
     void recipeStore.init();
@@ -19,19 +52,35 @@
 <div class="app-shell">
   {#if recipeStore.selectedRecipeId}
     {#if recipeStore.selectedRecipe}
-      <RecipeDetail
-        recipe={recipeStore.selectedRecipe}
-        checklist={recipeStore.checklist}
-        onBack={() => recipeStore.navigateToList()}
-        onToggleFavorite={(id) => void recipeStore.toggleFavorite(id)}
-        onSaveMemo={(id, memo) => recipeStore.saveMemo(id, memo)}
-        onDelete={(id) => recipeStore.removeRecipe(id)}
-        onToggleIngredient={(id, idx) => void recipeStore.toggleIngredientCheck(id, idx)}
-        onResetIngredients={(id) => void recipeStore.resetIngredientChecks(id)}
-        onToggleStep={(id, order) => void recipeStore.toggleStepComplete(id, order)}
-        onResetSteps={(id) => void recipeStore.resetStepCompletes(id)}
-        onNotify={(msg) => recipeStore.showToast(msg)}
-      />
+      {#if isEditing}
+        <RecipeEditor
+          recipe={recipeStore.selectedRecipe}
+          onCancel={exitEditMode}
+          onSave={async (id, patch) => {
+            await recipeStore.updateRecipe(id, patch);
+            exitEditMode();
+          }}
+        />
+      {:else}
+        <RecipeDetail
+          recipe={recipeStore.selectedRecipe}
+          checklist={recipeStore.checklist}
+          onBack={() => recipeStore.navigateToList()}
+          onEdit={() => {
+            if (recipeStore.selectedRecipe) {
+              enterEditMode(recipeStore.selectedRecipe.id);
+            }
+          }}
+          onToggleFavorite={(id) => void recipeStore.toggleFavorite(id)}
+          onSaveMemo={(id, memo) => recipeStore.saveMemo(id, memo)}
+          onDelete={(id) => recipeStore.removeRecipe(id)}
+          onToggleIngredient={(id, idx) => void recipeStore.toggleIngredientCheck(id, idx)}
+          onResetIngredients={(id) => void recipeStore.resetIngredientChecks(id)}
+          onToggleStep={(id, order) => void recipeStore.toggleStepComplete(id, order)}
+          onResetSteps={(id) => void recipeStore.resetStepCompletes(id)}
+          onNotify={(msg) => recipeStore.showToast(msg)}
+        />
+      {/if}
     {:else if !recipeStore.booted || recipeStore.loadingDetail || recipeStore.syncState === 'idle' || recipeStore.syncState === 'syncing'}
       <div class="detail-fallback">
         <p>レシピを読み込んでいます...</p>
@@ -42,7 +91,7 @@
         <p>削除されたか、リンクが正しくない可能性があります。</p>
         <button
           type="button"
-          class="btn-primary"
+          class="accent-btn"
           onclick={() => recipeStore.navigateToList()}
         >
           レシピ一覧へ戻る
@@ -62,7 +111,6 @@
       onTagSelect={(tag) => (recipeStore.activeTag = tag)}
       onFavoritesToggle={(only) => (recipeStore.favoritesOnly = only)}
       onSelectRecipe={(id) => recipeStore.navigateToRecipe(id)}
-      onToggleFavorite={(id) => void recipeStore.toggleFavorite(id)}
       onOpenIngest={() => (ingestOpen = true)}
       onRefresh={() => void recipeStore.syncWithServer({ silent: false })}
     />

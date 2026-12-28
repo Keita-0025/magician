@@ -22,7 +22,7 @@ use url::{Origin, Url};
 use uuid::Uuid;
 
 use crate::config::AppConfig;
-use crate::domain::{Recipe, RecipeFilter, RecipePatch};
+use crate::domain::{validate_cover_image, Recipe, RecipeFilter, RecipePatch};
 use crate::gemini::TemporaryMedia;
 use crate::instagram::{
     parse_webhook_payload, verify_signature, verify_webhook_token, ParsedInstagramEvent,
@@ -417,6 +417,7 @@ struct IngestRecipeRequest {
     image_base64: Option<String>,
     image_mime_type: Option<String>,
     media_url: Option<String>,
+    cover_image: Option<String>,
 }
 
 async fn ingest_recipe(
@@ -429,6 +430,12 @@ async fn ingest_recipe(
     let source_author = clean_opt(payload.source_author);
     let media_url = clean_opt(payload.media_url);
     let image_base64 = clean_opt(payload.image_base64);
+    let cover_image = match payload.cover_image.as_deref() {
+        Some(raw) => {
+            Some(validate_cover_image(raw).map_err(|e| ApiError::bad_request(e.to_string()))?)
+        }
+        None => None,
+    };
 
     if caption.is_none() && source_url.is_none() && media_url.is_none() && image_base64.is_none() {
         return Err(ApiError::bad_request(
@@ -452,7 +459,8 @@ async fn ingest_recipe(
         placeholder_title,
         source_url.clone(),
         source_author.clone(),
-    );
+    )
+    .with_cover_image(cover_image);
     let created = state.repo.create(recipe).await?;
 
     let job = PipelineJob {
