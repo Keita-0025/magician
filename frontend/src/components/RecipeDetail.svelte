@@ -310,27 +310,29 @@
     {/if}
 
     {#if displayCoverImage}
-      <div class="hero-media">
+      {#snippet heroPhoto(altText: string)}
         <img
           src={displayCoverImage}
-          alt={recipe.title}
+          alt={altText}
           class="hero-photo"
           onerror={() => {
             failedCoverSrc = displayCoverImage;
           }}
         />
+      {/snippet}
+      <div class="hero-media">
         {#if safeSourceUrl}
           <a
             href={safeSourceUrl}
             target="_blank"
             rel="noopener noreferrer"
-            class="hero-source-overlay"
+            class="hero-media-link"
+            aria-label="元の動画を見る"
           >
-            <svg viewBox="0 0 12 12" width="10" height="10" fill="currentColor" aria-hidden="true">
-              <path d="M2.5 1.8l7.5 4.2-7.5 4.2V1.8z" />
-            </svg>
-            <span>元動画を見る</span>
+            {@render heroPhoto('')}
           </a>
+        {:else}
+          {@render heroPhoto(recipe.title)}
         {/if}
       </div>
     {/if}

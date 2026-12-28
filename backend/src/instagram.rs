@@ -368,6 +368,69 @@ pub fn is_instagram_https_permalink(url_str: &str) -> bool {
     !(lower_path == "/accounts/login" || lower_path.starts_with("/accounts/login/"))
 }
 
+/// Normalizes a strict `https://` Instagram post/reel permalink (`/reel/`, `/reels/`, `/p/`, `/tv/`)
+/// into `https://www.instagram.com/<kind>/<shortcode>/embed/captioned/`, rejecting path traversal,
+/// query injection, and unsafe shortcodes.
+pub fn build_instagram_embed_url(source_url: &str) -> Option<String> {
+    let trimmed = source_url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    if !is_instagram_https_permalink(trimmed) {
+        return None;
+    }
+
+    // Reject raw backslashes, path-traversal, dot segments, or encoded path-separator sequences before URL normalization.
+    let (_, without_scheme) = trimmed.split_once("://")?;
+    if without_scheme.contains('\\') {
+        return None;
+    }
+    let raw_path = without_scheme
+        .split_once('/')
+        .map(|(_, rest)| rest.split(['?', '#']).next().unwrap_or(""))
+        .unwrap_or("");
+    let raw_path_lower = raw_path.to_ascii_lowercase();
+    if raw_path_lower.contains("..")
+        || raw_path_lower.contains("%2e")
+        || raw_path_lower.contains("%2f")
+        || raw_path_lower.contains("%5c")
+        || raw_path.split('/').any(|seg| seg == ".")
+    {
+        return None;
+    }
+
+    let parsed = Url::parse(trimmed).ok()?;
+    let trimmed_path = parsed.path().strip_prefix('/')?;
+    let trimmed_path = trimmed_path.strip_suffix('/').unwrap_or(trimmed_path);
+
+    let mut segments = trimmed_path.split('/');
+    let raw_kind = segments.next()?;
+    let shortcode = segments.next()?;
+    if segments.next().is_some() {
+        return None;
+    }
+
+    let kind = match raw_kind.to_ascii_lowercase().as_str() {
+        "reel" | "reels" => "reel",
+        "p" => "p",
+        "tv" => "tv",
+        _ => return None,
+    };
+
+    if shortcode.is_empty()
+        || shortcode.len() > 64
+        || !shortcode
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+
+    Some(format!(
+        "https://www.instagram.com/{kind}/{shortcode}/embed/captioned/"
+    ))
+}
+
 /// Checks whether a parsed URL is an allowed `https://` Instagram host (used for initial fetch and redirect hops).
 pub(crate) fn is_allowed_instagram_html_url(parsed: &Url) -> bool {
     parsed.scheme() == "https"

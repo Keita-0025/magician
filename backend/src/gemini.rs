@@ -28,7 +28,7 @@ const SYSTEM_INSTRUCTION: &str = "\
 \n4. 分量（`amount`）は計算しやすい数値（例: 0.5, 1, 200）とし、適量・少々など数値化できない場合は `amount` を `null`、`unit` に「適量」「少々」を入れること。\
 \n5. `servings` は正の数値（不明なら 2）とし、`steps` は 1 から始まる連番にすること。\
 \n6. 出力は必ず指定されたJSONスキーマに厳密に従うこと。\
-\n7. 動画入力時は、完成した料理が一番おいしそうに映っている瞬間の秒数（例: 12.5）を `cover_timestamp_seconds` に返すこと。完成カットが見つからない場合や、静止画・テキストのみの場合は `null` にすること。";
+\n7. 動画入力時は、動画の中で完成した料理が一番おいしそうに映っていて、できれば文字テロップが少ない綺麗なカットの秒数（例: 18.5）を優先して `cover_timestamp_seconds` に返すこと。完成カットが見つからない場合や、静止画・テキストのみの場合は `null` にすること。";
 
 #[derive(Debug, Error)]
 pub enum AiError {
@@ -118,6 +118,12 @@ pub trait RecipeAiClient: Send + Sync {
 #[async_trait]
 pub trait MediaFetcher: Send + Sync {
     async fn fetch_temporary(&self, url: &str) -> Result<TemporaryMedia, AiError>;
+
+    /// Fetches a video resolved from an Instagram embed page.
+    /// Production implementations enforce Meta CDN host + HTTPS port 443 on every redirect hop.
+    async fn fetch_embed_video(&self, url: &str) -> Result<TemporaryMedia, AiError> {
+        self.fetch_temporary(url).await
+    }
 }
 
 /// HTTPS-only media fetcher with SSRF protection (per-hop DNS pinning) and strict in-memory size limits.
@@ -438,6 +444,36 @@ impl MediaFetcher for HttpMediaFetcher {
             mime_type,
         })
     }
+
+    async fn fetch_embed_video(&self, url: &str) -> Result<TemporaryMedia, AiError> {
+        let fetched = fetch_https_pinned(
+            url,
+            self.max_bytes,
+            Duration::from_secs(30),
+            Duration::from_secs(10),
+            None,
+            |hop_url| {
+                if crate::thumbnail::is_allowed_embed_video_url(hop_url.as_str()) {
+                    Ok(())
+                } else {
+                    Err(AiError::SsrfBlocked(format!(
+                        "disallowed Instagram embed video redirect target: {}",
+                        hop_url.host_str().unwrap_or("<missing>")
+                    )))
+                }
+            },
+        )
+        .await?;
+
+        let mime_type = fetched
+            .content_type
+            .unwrap_or_else(|| guess_mime_from_url(&fetched.final_url));
+
+        Ok(TemporaryMedia {
+            bytes: fetched.bytes,
+            mime_type,
+        })
+    }
 }
 
 fn guess_mime_from_url(url: &Url) -> String {
@@ -627,7 +663,7 @@ impl RecipeAiClient for GeminiClient {
             .starts_with("video/")
         {
             prompt.push_str(
-                "動画の中で完成した料理が一番おいしそうに映っている瞬間の秒数（例: 12.5）を `cover_timestamp_seconds` に返してください。完成カットが見つからない場合は `null` にしてください。\n",
+                "動画の中で完成した料理が一番おいしそうに映っていて、できれば文字テロップが少ない綺麗なカットの秒数（例: 18.5）を優先して `cover_timestamp_seconds` に返してください。完成カットが見つからない場合は `null` にしてください。\n",
             );
         } else {
             prompt.push_str(
