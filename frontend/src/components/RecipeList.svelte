@@ -55,14 +55,45 @@
     return recipe.summary;
   }
 
+  let failedCoverById = $state<Record<string, string>>({});
+
+  function markCoverFailed(recipeId: string, src: string): void {
+    if (failedCoverById[recipeId] === src) return;
+    failedCoverById = { ...failedCoverById, [recipeId]: src };
+  }
+
+  $effect(() => {
+    const activeCovers = new Map<string, string | null>();
+    for (const recipe of recipes) {
+      activeCovers.set(recipe.id, getSafeCoverImage(recipe.cover_image));
+    }
+    const entries = Object.entries(failedCoverById);
+    if (entries.length === 0) return;
+
+    let changed = false;
+    const next: Record<string, string> = {};
+    for (const [id, failedSrc] of entries) {
+      if (activeCovers.has(id) && activeCovers.get(id) === failedSrc) {
+        next[id] = failedSrc;
+      } else {
+        changed = true;
+      }
+    }
+    if (changed) {
+      failedCoverById = next;
+    }
+  });
+
   const recipeRows = $derived(
     recipes.map((recipe) => {
       const safeCover = getSafeCoverImage(recipe.cover_image);
+      const displayCover =
+        safeCover && failedCoverById[recipe.id] !== safeCover ? safeCover : null;
       return {
         recipe,
-        safeCover,
+        displayCover,
         showThumb:
-          Boolean(safeCover) || recipe.status === 'processing' || recipe.status === 'enriching',
+          Boolean(displayCover) || recipe.status === 'processing' || recipe.status === 'enriching',
         preview: ingredientPreview(recipe),
       };
     }),
@@ -194,20 +225,21 @@
         {/if}
       </div>
     {:else}
-      {#each recipeRows as { recipe, safeCover, showThumb, preview } (recipe.id)}
+      {#each recipeRows as { recipe, displayCover, showThumb, preview } (recipe.id)}
         <button
           type="button"
           class="recipe-row"
           onclick={() => onSelectRecipe(recipe.id)}
         >
           {#if showThumb}
-            {#if safeCover}
+            {#if displayCover}
               <img
-                src={safeCover}
+                src={displayCover}
                 alt=""
                 class="row-thumb"
                 loading="lazy"
                 decoding="async"
+                onerror={() => markCoverFailed(recipe.id, displayCover)}
               />
             {:else}
               <div class="row-thumb row-thumb-placeholder" aria-hidden="true">

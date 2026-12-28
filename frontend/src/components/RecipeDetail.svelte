@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
   import { getSafeCoverImage } from '../lib/imageCompress';
+  import { isRecipePending } from '../lib/recipeEdit';
   import { formatScaledAmount, scaleAmount } from '../lib/scaling';
   import type { Ingredient, Recipe, RecipeChecklistState } from '../lib/types';
   import { createWakeLockManager } from '../lib/wakeLock';
@@ -8,8 +9,9 @@
   interface Props {
     recipe: Recipe;
     checklist: RecipeChecklistState;
+    unsavedMemo?: string | null;
     onBack: () => void;
-    onEdit: () => void;
+    onEdit: (draftMemo?: string) => void;
     onToggleFavorite: (id: string) => void;
     onSaveMemo: (id: string, memo: string) => Promise<boolean>;
     onDelete: (id: string) => Promise<void>;
@@ -23,6 +25,7 @@
   let {
     recipe,
     checklist,
+    unsavedMemo = null,
     onBack,
     onEdit,
     onToggleFavorite,
@@ -44,6 +47,7 @@
   let confirmDelete = $state(false);
   let deleting = $state(false);
   let showAiNote = $state(false);
+  let failedCoverSrc = $state<string | null>(null);
 
   function normalizeBaseServings(value: number): number {
     return Number.isFinite(value) && value > 0 ? value : 2;
@@ -58,14 +62,20 @@
     if (id !== lastRecipeId) {
       lastRecipeId = id;
       servingsCustomized = false;
-      memoEdited = false;
       targetServings = nextServings;
-      memoDraft = nextMemo;
+      if (unsavedMemo !== null && unsavedMemo !== undefined) {
+        memoDraft = unsavedMemo;
+        memoEdited = unsavedMemo !== nextMemo;
+      } else {
+        memoDraft = nextMemo;
+        memoEdited = false;
+      }
       memoSaving = false;
       memoSaved = false;
       confirmDelete = false;
       deleting = false;
       showAiNote = false;
+      failedCoverSrc = null;
       return;
     }
 
@@ -105,7 +115,17 @@
   }
 
   const baseServings = $derived(normalizeBaseServings(recipe.servings));
+  const isPending = $derived(isRecipePending(recipe.status));
   const safeCoverImage = $derived(getSafeCoverImage(recipe.cover_image));
+  const displayCoverImage = $derived(
+    safeCoverImage && safeCoverImage !== failedCoverSrc ? safeCoverImage : null,
+  );
+
+  $effect(() => {
+    if (failedCoverSrc !== null && safeCoverImage !== failedCoverSrc) {
+      failedCoverSrc = null;
+    }
+  });
 
   const servingOptions = $derived.by<number[]>(() => {
     const preset = [1, 2, 3, 4];
@@ -255,7 +275,16 @@
     </button>
 
     <div class="nav-right">
-      <button type="button" class="nav-text-btn" onclick={onEdit}>
+      <button
+        type="button"
+        class="nav-text-btn"
+        disabled={isPending}
+        title={isPending ? 'AI解析が完了すると編集できます' : undefined}
+        onclick={() => {
+          if (isPending) return;
+          onEdit(memoDirty ? memoDraft : undefined);
+        }}
+      >
         編集
       </button>
 
@@ -277,12 +306,12 @@
     {#if recipe.status === 'processing'}
       <div class="status-strip" role="status">
         <strong>AIがレシピを解析中です</strong>
-        <p>材料と手順の整理が終わりしだい自動で表示が更新されます。</p>
+        <p>材料と手順の整理が終わりしだい自動で表示が更新されます。完了後に編集できます。</p>
       </div>
     {:else if recipe.status === 'enriching'}
       <div class="status-strip" role="status">
         <strong>動画から詳細を補完中</strong>
-        <p>先に整理できたレシピを表示しています。完了すると火加減やコツが更新されます。</p>
+        <p>先に整理できたレシピを表示しています。完了すると火加減やコツが更新され、編集できるようになります。</p>
       </div>
     {:else if recipe.status === 'failed'}
       <div class="status-strip status-strip-error" role="alert">
@@ -291,9 +320,16 @@
       </div>
     {/if}
 
-    {#if safeCoverImage}
+    {#if displayCoverImage}
       <div class="hero-media">
-        <img src={safeCoverImage} alt={recipe.title} class="hero-photo" />
+        <img
+          src={displayCoverImage}
+          alt={recipe.title}
+          class="hero-photo"
+          onerror={() => {
+            failedCoverSrc = displayCoverImage;
+          }}
+        />
         {#if safeSourceUrl}
           <a
             href={safeSourceUrl}
@@ -354,9 +390,9 @@
         </p>
       {/if}
 
-      {#if (!safeCoverImage && safeSourceUrl) || (!safeSourceUrl && recipe.source_author)}
+      {#if (!displayCoverImage && safeSourceUrl) || (!safeSourceUrl && recipe.source_author)}
         <div class="detail-source-inline">
-          {#if !safeCoverImage && safeSourceUrl}
+          {#if !displayCoverImage && safeSourceUrl}
             <a
               href={safeSourceUrl}
               target="_blank"

@@ -1,35 +1,32 @@
 <script lang="ts">
   import { compressImageFile, getSafeCoverImage } from '../lib/imageCompress';
   import {
-    MAX_COOK_TIME_MINUTES,
-    type Ingredient,
-    type Recipe,
-    type RecipeStep,
-    type UpdateRecipeRequest,
-  } from '../lib/types';
+    buildEditorPatch,
+    isRecipePending,
+    normalizeTagValue,
+    type EditableIngredientInput,
+    type EditableStepInput,
+    type EditorBaseline,
+  } from '../lib/recipeEdit';
+  import type { Recipe, UpdateRecipeRequest } from '../lib/types';
 
   interface Props {
     recipe: Recipe;
+    initialMemo?: string | null;
     onCancel: () => void;
+    onCloseClean?: () => void;
     onSave: (id: string, patch: UpdateRecipeRequest) => Promise<void>;
   }
 
-  interface EditableIngredient {
+  interface EditableIngredient extends EditableIngredientInput {
     _key: number;
-    name: string;
-    amountText: string;
-    unit: string;
-    note: string;
-    group: string;
   }
 
-  interface EditableStep {
+  interface EditableStep extends EditableStepInput {
     _key: number;
-    instruction: string;
-    tip: string;
   }
 
-  let { recipe, onCancel, onSave }: Props = $props();
+  let { recipe, initialMemo = null, onCancel, onCloseClean, onSave }: Props = $props();
 
   let nextKey = 1;
   function allocateKey(): number {
@@ -45,7 +42,9 @@
   let ingredients = $state<EditableIngredient[]>([]);
   let steps = $state<EditableStep[]>([]);
   let coverImage = $state<string | null>(null);
-  let initialCoverImage = $state<string | null>(null);
+  let memo = $state('');
+  let baseline = $state<EditorBaseline | null>(null);
+  let failedCoverPreviewSrc = $state<string | null>(null);
   let compressing = $state(false);
   let saving = $state(false);
   let errorMessage = $state<string | null>(null);
@@ -78,20 +77,42 @@
       note: item.note ?? '',
       group: item.group ?? '',
     }));
-    steps = [...recipe.steps]
-      .sort((a, b) => a.order - b.order)
-      .map((step) => ({
-        _key: allocateKey(),
-        instruction: step.instruction,
-        tip: step.tip ?? '',
-      }));
+    const sortedSteps = [...recipe.steps].sort((a, b) => a.order - b.order);
+    steps = sortedSteps.map((step) => ({
+      _key: allocateKey(),
+      instruction: step.instruction,
+      tip: step.tip ?? '',
+    }));
     const safeCover = getSafeCoverImage(recipe.cover_image);
     coverImage = safeCover;
-    initialCoverImage = safeCover;
+    failedCoverPreviewSrc = null;
+    const savedMemo = recipe.memo ?? '';
+    memo = initialMemo !== null && initialMemo !== undefined ? initialMemo : savedMemo;
+    baseline = {
+      title: recipe.title,
+      summary: recipe.summary ?? '',
+      servings: recipe.servings,
+      cook_time_minutes: recipe.cook_time_minutes ?? null,
+      tags: [...recipe.tags],
+      ingredients: recipe.ingredients.map((item) => ({ ...item })),
+      steps: sortedSteps.map((step) => ({ ...step })),
+      cover_image: safeCover,
+      memo: savedMemo,
+    };
     errorMessage = null;
   });
 
-  const canSave = $derived(!saving && !compressing && title.trim().length > 0);
+  const isPending = $derived(isRecipePending(recipe.status));
+  const canSave = $derived(!saving && !compressing && !isPending && title.trim().length > 0);
+  const coverPreviewBroken = $derived(
+    Boolean(coverImage && failedCoverPreviewSrc === coverImage),
+  );
+
+  $effect(() => {
+    if (failedCoverPreviewSrc !== null && coverImage !== failedCoverPreviewSrc) {
+      failedCoverPreviewSrc = null;
+    }
+  });
 
   async function handleCoverFileChange(event: Event): Promise<void> {
     const input = event.currentTarget as HTMLInputElement;
@@ -104,6 +125,7 @@
     try {
       const compressed = await compressImageFile(file);
       coverImage = compressed.dataUrl;
+      failedCoverPreviewSrc = null;
     } catch (err) {
       showFormError(
         err instanceof Error ? err.message : 'カバー写真の読み込みに失敗しました。',
@@ -115,10 +137,11 @@
 
   function removeCoverImage(): void {
     coverImage = null;
+    failedCoverPreviewSrc = null;
   }
 
   function addTag(): void {
-    const cleaned = tagInput.trim().replace(/^#+/, '').trim();
+    const cleaned = normalizeTagValue(tagInput);
     if (!cleaned) return;
     if (!tags.includes(cleaned)) {
       tags = [...tags, cleaned];
@@ -191,98 +214,76 @@
 
   async function handleSubmit(event?: Event): Promise<void> {
     event?.preventDefault();
-    if (!canSave) return;
+    if (saving || compressing) return;
+
+    if (isRecipePending(recipe.status)) {
+      errorMessage = null;
+      if (typeof window !== 'undefined') {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+      return;
+    }
 
     errorMessage = null;
-    const trimmedTitle = title.trim();
-    if (!trimmedTitle) {
-      showFormError('料理名を入力してください。');
-      return;
-    }
-
-    const rawServings = String(servingsText ?? '').trim();
-    const parsedServings = Number(rawServings);
-    if (!rawServings || !Number.isFinite(parsedServings) || parsedServings <= 0) {
-      showFormError('基本人数は0より大きい数値を入力してください。');
-      return;
-    }
-
-    const rawCookTime = String(cookTimeText ?? '').trim();
-    let parsedCookTime: number | null = null;
-    if (rawCookTime.length > 0) {
-      const num = Number(rawCookTime);
-      if (
-        !Number.isFinite(num) ||
-        !Number.isInteger(num) ||
-        num < 0 ||
-        num > MAX_COOK_TIME_MINUTES
-      ) {
-        showFormError('調理時間は0以上の有効な整数（分）で入力してください。');
-        return;
-      }
-      parsedCookTime = num;
-    }
-
-    const builtIngredients: Ingredient[] = [];
-    for (const row of ingredients) {
-      const name = row.name.trim();
-      if (!name) continue;
-      const amountRaw = String(row.amountText ?? '').trim();
-      let amount: number | null = null;
-      if (amountRaw.length > 0) {
-        const parsedAmount = Number(amountRaw);
-        if (!Number.isFinite(parsedAmount) || parsedAmount < 0) {
-          showFormError(`材料「${name}」の分量は0以上の数値で入力してください。`);
-          return;
-        }
-        amount = parsedAmount;
-      }
-      builtIngredients.push({
-        name,
-        amount,
-        unit: row.unit.trim(),
-        note: row.note.trim() || null,
-        group: row.group.trim() || null,
-      });
-    }
-
-    const builtSteps: RecipeStep[] = steps
-      .map((row) => ({
-        instruction: row.instruction.trim(),
-        tip: row.tip.trim() || null,
-      }))
-      .filter((row) => row.instruction.length > 0)
-      .map((row, idx) => ({
-        order: idx + 1,
-        instruction: row.instruction,
-        tip: row.tip,
-      }));
-
-    const patch: UpdateRecipeRequest = {
-      title: trimmedTitle,
-      summary: summary.trim(),
-      servings: parsedServings,
-      cook_time_minutes: parsedCookTime,
-      tags: [...tags],
-      ingredients: builtIngredients,
-      steps: builtSteps,
+    const currentBaseline: EditorBaseline = baseline ?? {
+      title: recipe.title,
+      summary: recipe.summary ?? '',
+      servings: recipe.servings,
+      cook_time_minutes: recipe.cook_time_minutes ?? null,
+      tags: [...recipe.tags],
+      ingredients: recipe.ingredients,
+      steps: [...recipe.steps].sort((a, b) => a.order - b.order),
+      cover_image: getSafeCoverImage(recipe.cover_image),
+      memo: recipe.memo ?? '',
     };
 
-    if (coverImage !== initialCoverImage) {
-      patch.cover_image = coverImage;
+    const result = buildEditorPatch(
+      {
+        title,
+        summary,
+        servingsText,
+        cookTimeText,
+        tags,
+        tagInput,
+        ingredients,
+        steps,
+        coverImage,
+        memo,
+      },
+      currentBaseline,
+    );
+
+    if (!result.ok) {
+      showFormError(result.error);
+      return;
     }
 
+    if (tagInput.trim().length > 0) {
+      tags = result.resolvedTags;
+      tagInput = '';
+    }
+
+    if (!result.hasChanges) {
+      (onCloseClean ?? onCancel)();
+      return;
+    }
+
+    const targetId = recipe.id;
     saving = true;
     try {
-      await onSave(recipe.id, patch);
+      await onSave(targetId, result.patch);
     } catch (err) {
-      showFormError(
-        err instanceof Error
-          ? `保存に失敗しました: ${err.message}`
-          : '保存に失敗しました。時間をおいて再度お試しください。',
-      );
+      if (recipe.id === targetId && !isRecipePending(recipe.status)) {
+        showFormError(
+          err instanceof Error
+            ? `保存に失敗しました: ${err.message}`
+            : '保存に失敗しました。時間をおいて再度お試しください。',
+        );
+      }
     } finally {
-      saving = false;
+      if (recipe.id === targetId) {
+        saving = false;
+      }
     }
   }
 </script>
@@ -311,7 +312,11 @@
   </header>
 
   <form class="editor-form" onsubmit={handleSubmit}>
-    {#if errorMessage}
+    {#if isPending}
+      <p class="form-error" role="alert">
+        AI解析中のため現在は保存できません。解析完了後に再度お試しください。
+      </p>
+    {:else if errorMessage}
       <p class="form-error" role="alert">{errorMessage}</p>
     {/if}
 
@@ -319,7 +324,27 @@
       <span class="editor-label">カバー写真</span>
       {#if coverImage}
         <div class="editor-cover-wrap">
-          <img src={coverImage} alt="カバー写真プレビュー" class="editor-cover-img" />
+          {#if coverPreviewBroken}
+            <label class="cover-upload-box">
+              <input
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                class="sr-only"
+                disabled={saving || compressing}
+                onchange={handleCoverFileChange}
+              />
+              <span>現在の写真を読み込めませんでした。タップして差し替えるか削除してください。</span>
+            </label>
+          {:else}
+            <img
+              src={coverImage}
+              alt="カバー写真プレビュー"
+              class="editor-cover-img"
+              onerror={() => {
+                failedCoverPreviewSrc = coverImage;
+              }}
+            />
+          {/if}
           <div class="editor-cover-actions">
             <label class="text-btn">
               <input
@@ -648,5 +673,18 @@
         手順を追加
       </button>
     </section>
+
+    <div class="section-band section-band-bleed" aria-hidden="true"></div>
+
+    <label class="editor-field">
+      <span class="editor-label">マイメモ</span>
+      <textarea
+        class="editor-textarea"
+        rows="3"
+        placeholder="味のアレンジや次回の調整メモを残せます"
+        bind:value={memo}
+        disabled={saving}
+      ></textarea>
+    </label>
   </form>
 </div>

@@ -425,7 +425,7 @@ describe('RecipeStore', () => {
     store.destroy();
   });
 
-  it('applies updateRecipe locally without writing to IndexedDB in demo mode', async () => {
+  it('applies updateRecipe locally without writing to IndexedDB in demo mode and rejects pending status', async () => {
     const storage = createStructuredCloneEnforcingStorage();
     vi.stubGlobal(
       'fetch',
@@ -438,7 +438,12 @@ describe('RecipeStore', () => {
     await store.init();
     expect(store.syncState).toBe('demo');
 
-    const targetId = store.recipes[0].id;
+    const pendingDemo = store.recipes.find((r) => r.status === 'enriching')!;
+    await expect(
+      store.updateRecipe(pendingDemo.id, { title: '解析中は編集不可' }),
+    ).rejects.toThrow('AI解析中のため保存できません');
+
+    const targetId = store.recipes.find((r) => r.status === 'ready')!.id;
     const updated = await store.updateRecipe(targetId, {
       title: 'デモ編集済みタイトル',
       cover_image: 'data:image/jpeg;base64,AAAA',
@@ -453,12 +458,17 @@ describe('RecipeStore', () => {
     store.destroy();
   });
 
-  it('rejects invalid cover_image and overflow cook_time_minutes before mutating state', async () => {
+  it('rejects invalid cover_image, overflow cook_time_minutes, and pending statuses before mutating state', async () => {
     const storage = createStructuredCloneEnforcingStorage();
     const initial = makeRealRecipe({ id: 'val-1', cover_image: null });
+    const processing = makeRealRecipe({ id: 'proc-1', status: 'processing' });
+    const enriching = makeRealRecipe({ id: 'enr-1', status: 'enriching' });
     const mockFetch = vi.fn(async (input: string) => {
       if (input === '/api/recipes') {
-        return jsonResponse({ recipes: [initial], server_time: '2026-12-27T12:00:00Z' });
+        return jsonResponse({
+          recipes: [initial, processing, enriching],
+          server_time: '2026-12-27T12:00:00Z',
+        });
       }
       return jsonResponse({}, 500);
     });
@@ -473,12 +483,207 @@ describe('RecipeStore', () => {
     await expect(
       store.updateRecipe('val-1', { cook_time_minutes: 2_147_483_648 }),
     ).rejects.toThrow('調理時間は0以上の有効な整数（分）で入力してください');
+    await expect(store.updateRecipe('proc-1', { title: '変更' })).rejects.toThrow(
+      'AI解析中のため保存できません',
+    );
+    await expect(store.updateRecipe('enr-1', { title: '変更' })).rejects.toThrow(
+      'AI解析中のため保存できません',
+    );
     expect(mockFetch).toHaveBeenCalledTimes(1);
 
     store.destroy();
   });
 
-  it('blocks updateRecipe when offline, purges on 404, guards concurrent updates, and resets edited checklists', async () => {
+  it('preserves checklists on title/cover edits even when identical ingredients/steps are passed, and resets only when content actually changes (Major 2)', async () => {
+    const storage = createStructuredCloneEnforcingStorage();
+    const initial = makeRealRecipe({
+      id: 'chk-1',
+      title: '初期料理',
+      cover_image: null,
+    });
+
+    let currentRecipe = initial;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string, init?: RequestInit) => {
+        if (input === '/api/recipes' && init?.method === 'GET') {
+          return jsonResponse({ recipes: [currentRecipe], server_time: '2026-12-27T12:00:00Z' });
+        }
+        if (input === '/api/recipes/chk-1' && init?.method === 'GET') {
+          return jsonResponse(currentRecipe);
+        }
+        if (input === '/api/recipes/chk-1' && init?.method === 'PATCH') {
+          const patch = JSON.parse(String(init.body)) as Record<string, unknown>;
+          currentRecipe = { ...currentRecipe, ...patch, updated_at: '2026-12-27T12:05:00Z' };
+          return jsonResponse(currentRecipe);
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    const store = new RecipeStore(storage);
+    await store.init();
+    store.navigateToRecipe('chk-1');
+    await store.toggleIngredientCheck('chk-1', 0);
+    await store.toggleIngredientCheck('chk-1', 2);
+    await store.toggleStepComplete('chk-1', 1);
+
+    // 1. Update title & cover_image while passing identical ingredients and steps -> checklists stay intact.
+    await store.updateRecipe('chk-1', {
+      title: '写真とタイトルだけ変更',
+      cover_image: 'data:image/jpeg;base64,AAAA',
+      ingredients: initial.ingredients.map((item) => ({ ...item, name: ` ${item.name} ` })),
+      steps: initial.steps.map((step) => ({ ...step })),
+    });
+    expect(store.checklist.checkedIngredients).toEqual([0, 2]);
+    expect(store.checklist.completedSteps).toEqual([1]);
+
+    // 2. Actually edit ingredients -> only ingredient checks reset, step checks remain.
+    await store.updateRecipe('chk-1', {
+      ingredients: [...initial.ingredients, { name: 'ねぎ', amount: 1, unit: '本', note: null, group: null }],
+    });
+    expect(store.checklist.checkedIngredients).toEqual([]);
+    expect(store.checklist.completedSteps).toEqual([1]);
+
+    // 3. Re-check an ingredient and actually edit steps -> only step checks reset.
+    await store.toggleIngredientCheck('chk-1', 0);
+    await store.updateRecipe('chk-1', {
+      steps: [{ order: 1, instruction: '完全に新しい手順', tip: null }],
+    });
+    expect(store.checklist.checkedIngredients).toEqual([0]);
+    expect(store.checklist.completedSteps).toEqual([]);
+
+    store.destroy();
+  });
+
+  it('prevents stale fetchSingleRecipe and syncWithServer responses from rolling back edits or resurrecting deleted recipes (Major 3)', async () => {
+    const storage = createStructuredCloneEnforcingStorage();
+    const rEdit = makeRealRecipe({ id: 'race-edit', title: '編集前タイトル', updated_at: '2026-12-27T10:00:00Z' });
+    const rDelete = makeRealRecipe({ id: 'race-del', title: '削除予定レシピ', updated_at: '2026-12-27T10:01:00Z' });
+    const rOther = makeRealRecipe({ id: 'race-other', title: '他端末更新前', updated_at: '2026-12-27T10:02:00Z' });
+
+    let resolveDetailEdit: ((res: Response) => void) | null = null;
+    let resolveDetailDel: ((res: Response) => void) | null = null;
+    let resolveDiffSync: ((res: Response) => void) | null = null;
+    let resolveFullSync: ((res: Response) => void) | null = null;
+    let resolveInflightPatch: ((res: Response) => void) | null = null;
+    let listCallCount = 0;
+    let patchEditCount = 0;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string, init?: RequestInit) => {
+        if (input === '/api/recipes' && init?.method === 'GET') {
+          listCallCount += 1;
+          if (listCallCount === 1) {
+            return Promise.resolve(
+              jsonResponse({
+                recipes: [rEdit, rDelete, rOther],
+                server_time: '2026-12-27T12:00:00Z',
+              }),
+            );
+          }
+          return new Promise<Response>((resolve) => {
+            resolveFullSync = resolve;
+          });
+        }
+        if (input.startsWith('/api/recipes?updated_since=') && init?.method === 'GET') {
+          return new Promise<Response>((resolve) => {
+            resolveDiffSync = resolve;
+          });
+        }
+        if (input === '/api/recipes/race-edit' && init?.method === 'GET') {
+          return new Promise<Response>((resolve) => {
+            resolveDetailEdit = resolve;
+          });
+        }
+        if (input === '/api/recipes/race-del' && init?.method === 'GET') {
+          return new Promise<Response>((resolve) => {
+            resolveDetailDel = resolve;
+          });
+        }
+        if (input === '/api/recipes/race-edit' && init?.method === 'PATCH') {
+          patchEditCount += 1;
+          const patch = JSON.parse(String(init.body)) as Record<string, unknown>;
+          if (patchEditCount === 3) {
+            return new Promise<Response>((resolve) => {
+              resolveInflightPatch = resolve;
+            });
+          }
+          return Promise.resolve(
+            jsonResponse({ ...rEdit, ...patch, updated_at: '2026-12-27T12:10:00Z' }),
+          );
+        }
+        if (input === '/api/recipes/race-del' && init?.method === 'DELETE') {
+          return Promise.resolve(new Response(null, { status: 204 }));
+        }
+        return Promise.resolve(jsonResponse({}, 404));
+      }),
+    );
+
+    const store = new RecipeStore(storage);
+    await store.init();
+
+    // 1. Start detail GET for race-edit, then complete updateRecipe before GET resolves.
+    store.navigateToRecipe('race-edit');
+    await store.updateRecipe('race-edit', { title: '保存済みタイトル' });
+    resolveDetailEdit!(jsonResponse(rEdit));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(store.recipes.find((r) => r.id === 'race-edit')?.title).toBe('保存済みタイトル');
+    expect((await storage.getRecipe('race-edit'))?.title).toBe('保存済みタイトル');
+
+    // 2. Start detail GET for race-del and full sync, then update race-edit and delete race-del before either resolves.
+    store.navigateToRecipe('race-del');
+    const fullSyncPromise = store.syncWithServer({ silent: false });
+    await store.updateRecipe('race-edit', { title: 'フル同期中に保存済み' });
+    await store.removeRecipe('race-del');
+
+    resolveDetailDel!(jsonResponse(rDelete));
+    resolveFullSync!(
+      jsonResponse({
+        recipes: [
+          rEdit, // stale pre-edit snapshot
+          rDelete, // stale pre-delete snapshot
+          { ...rOther, title: '他端末から更新', updated_at: '2026-12-27T12:15:00Z' },
+        ],
+        server_time: '2026-12-27T12:16:00Z',
+      }),
+    );
+    await fullSyncPromise;
+    expect(store.recipes.find((r) => r.id === 'race-edit')?.title).toBe('フル同期中に保存済み');
+    expect((await storage.getRecipe('race-edit'))?.title).toBe('フル同期中に保存済み');
+    expect(store.recipes.some((r) => r.id === 'race-del')).toBe(false);
+    expect(await storage.getRecipe('race-del')).toBeNull();
+    expect(store.recipes.find((r) => r.id === 'race-other')?.title).toBe('他端末から更新');
+
+    // 3. Start an in-flight PATCH on race-edit, then start a differential sync whose GET resolves
+    //    with stale data while the PATCH is still in flight -> optimistic/saved edit must survive.
+    const secondPatchPromise = store.updateRecipe('race-edit', { title: '進行中PATCHタイトル' });
+    const diffSyncPromise = store.syncWithServer({ silent: true });
+    resolveDiffSync!(
+      jsonResponse({
+        recipes: [
+          { ...rEdit, title: '古いポーリング結果', updated_at: '2026-12-27T12:17:00Z' },
+          { ...rOther, title: '差分同期で更新', updated_at: '2026-12-27T12:18:00Z' },
+        ],
+        server_time: '2026-12-27T12:19:00Z',
+      }),
+    );
+    await diffSyncPromise;
+    expect(store.recipes.find((r) => r.id === 'race-edit')?.title).toBe('進行中PATCHタイトル');
+    expect(store.recipes.find((r) => r.id === 'race-other')?.title).toBe('差分同期で更新');
+
+    resolveInflightPatch!(
+      jsonResponse({ ...rEdit, title: '進行中PATCHタイトル', updated_at: '2026-12-27T12:20:00Z' }),
+    );
+    await secondPatchPromise;
+    expect(store.recipes.find((r) => r.id === 'race-edit')?.title).toBe('進行中PATCHタイトル');
+
+    store.destroy();
+  });
+
+  it('retries PATCH from offline state, rolls back if still offline, and recovers to online on success (Major 4)', async () => {
     const storage = createStructuredCloneEnforcingStorage();
     const cached = makeRealRecipe({
       id: 'off-1',
@@ -488,23 +693,41 @@ describe('RecipeStore', () => {
     await storage.upsertRecipe(cached);
     await storage.setLastSyncedAt('2026-12-27T09:00:00Z');
 
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => {
+    let networkOnline = false;
+    const mockFetch = vi.fn(async (input: string, init?: RequestInit) => {
+      if (!networkOnline) {
         throw new TypeError('offline');
-      }),
-    );
+      }
+      if (input === '/api/recipes/off-1' && init?.method === 'PATCH') {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return jsonResponse({ ...cached, ...body, updated_at: '2026-12-27T12:30:00Z' });
+      }
+      return jsonResponse({}, 404);
+    });
+    vi.stubGlobal('fetch', mockFetch);
 
     const offlineStore = new RecipeStore(storage);
     await offlineStore.init();
     expect(offlineStore.syncState).toBe('offline');
-    await expect(offlineStore.updateRecipe('off-1', { title: '変更不可' })).rejects.toThrow(
-      'オフライン中はレシピをサーバーへ保存できません',
-    );
-    expect(offlineStore.recipes[0].title).toBe('キャッシュ済');
-    offlineStore.destroy();
 
-    // Online: verify 404 purge, omitted cover_image preservation, concurrent rollback guard, and checklist reset.
+    // Still offline -> attempts PATCH, fails, rolls back memory & IndexedDB, stays offline.
+    await expect(offlineStore.updateRecipe('off-1', { title: '失敗する変更' })).rejects.toThrow();
+    expect(offlineStore.recipes[0].title).toBe('キャッシュ済');
+    expect((await storage.getRecipe('off-1'))?.title).toBe('キャッシュ済');
+    expect(offlineStore.syncState).toBe('offline');
+
+    // Network comes back -> retrying save from editor succeeds and restores online state.
+    networkOnline = true;
+    const saved = await offlineStore.updateRecipe('off-1', { title: '復帰後の保存' });
+    expect(saved.title).toBe('復帰後の保存');
+    expect(offlineStore.recipes[0].title).toBe('復帰後の保存');
+    expect((await storage.getRecipe('off-1'))?.title).toBe('復帰後の保存');
+    expect(offlineStore.syncState).toBe('online');
+
+    offlineStore.destroy();
+  });
+
+  it('purges on 404, preserves omitted cover_image, guards concurrent updates, and resets edited checklists', async () => {
     const storage2 = createStructuredCloneEnforcingStorage();
     const r1 = makeRealRecipe({
       id: 'conc-1',
@@ -579,6 +802,309 @@ describe('RecipeStore', () => {
     await expect(store.updateRecipe('gone-1', { title: '更新' })).rejects.toThrow();
     expect(store.recipes.some((r) => r.id === 'gone-1')).toBe(false);
     expect(await storage2.getRecipe('gone-1')).toBeNull();
+
+    store.destroy();
+  });
+
+  it('sends DELETE/PATCH to server during syncing state so deletions and edits do not revert on next sync', async () => {
+    const storage = createStructuredCloneEnforcingStorage();
+    const rDel = makeRealRecipe({ id: 'sync-del', title: '同期中に削除', updated_at: '2026-12-27T10:00:00Z' });
+    const rFav = makeRealRecipe({ id: 'sync-fav', title: '同期中にお気に入り', is_favorite: false, memo: '', updated_at: '2026-12-27T10:01:00Z' });
+
+    let serverRecipes = [rDel, rFav];
+    let resolveSecondSync: ((res: Response) => void) | null = null;
+    let listCallCount = 0;
+    let deleteCallCount = 0;
+    let favPatchCount = 0;
+    let memoPatchCount = 0;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string, init?: RequestInit) => {
+        if (input === '/api/recipes' && init?.method === 'GET') {
+          listCallCount += 1;
+          if (listCallCount === 1) {
+            return Promise.resolve(
+              jsonResponse({ recipes: serverRecipes, server_time: '2026-12-27T12:00:00Z' }),
+            );
+          }
+          if (listCallCount === 2) {
+            return new Promise<Response>((resolve) => {
+              resolveSecondSync = resolve;
+            });
+          }
+          return Promise.resolve(
+            jsonResponse({ recipes: serverRecipes, server_time: '2026-12-27T12:10:00Z' }),
+          );
+        }
+        if (input === '/api/recipes/sync-del' && init?.method === 'DELETE') {
+          deleteCallCount += 1;
+          serverRecipes = serverRecipes.filter((r) => r.id !== 'sync-del');
+          return Promise.resolve(new Response(null, { status: 204 }));
+        }
+        if (input === '/api/recipes/sync-fav' && init?.method === 'PATCH') {
+          const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+          if ('is_favorite' in body) favPatchCount += 1;
+          if ('memo' in body) memoPatchCount += 1;
+          serverRecipes = serverRecipes.map((r) =>
+            r.id === 'sync-fav' ? { ...r, ...body, updated_at: '2026-12-27T12:05:00Z' } : r,
+          );
+          return Promise.resolve(jsonResponse(serverRecipes.find((r) => r.id === 'sync-fav')));
+        }
+        return Promise.resolve(jsonResponse({}, 404));
+      }),
+    );
+
+    const store = new RecipeStore(storage);
+    await store.init();
+
+    // Start manual full refresh -> syncState becomes 'syncing'.
+    const fullSync = store.syncWithServer({ silent: false });
+    expect(store.syncState).toBe('syncing');
+
+    await store.removeRecipe('sync-del');
+    await store.toggleFavorite('sync-fav');
+    await store.saveMemo('sync-fav', '同期中メモ');
+
+    expect(deleteCallCount).toBe(1);
+    expect(favPatchCount).toBe(1);
+    expect(memoPatchCount).toBe(1);
+
+    // Resolve stale full sync with pre-mutation server snapshot.
+    resolveSecondSync!(
+      jsonResponse({ recipes: [rDel, rFav], server_time: '2026-12-27T12:02:00Z' }),
+    );
+    await fullSync;
+
+    // Follow-up full sync from server confirms deletion and edits persisted.
+    await store.syncWithServer({ silent: false });
+    expect(store.recipes.some((r) => r.id === 'sync-del')).toBe(false);
+    expect(store.recipes.find((r) => r.id === 'sync-fav')?.is_favorite).toBe(true);
+    expect(store.recipes.find((r) => r.id === 'sync-fav')?.memo).toBe('同期中メモ');
+
+    store.destroy();
+  });
+
+  it('does not advance lastSyncedAt when differential sync skips a protected item, so enriching->ready is picked up on next poll', async () => {
+    const storage = createStructuredCloneEnforcingStorage();
+    const enriching = makeRealRecipe({
+      id: 'enr-poll',
+      status: 'enriching',
+      is_favorite: false,
+      updated_at: '2026-12-27T10:00:00Z',
+    });
+    const readyFromServer = {
+      ...enriching,
+      status: 'ready' as const,
+      is_favorite: true,
+      title: '補完完了レシピ',
+      updated_at: '2026-12-27T12:01:00Z',
+    };
+
+    let resolveFavPatch: ((res: Response) => void) | null = null;
+    let resolveFirstDiff: ((res: Response) => void) | null = null;
+    const requestedUrls: string[] = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string, init?: RequestInit) => {
+        if (init?.method === 'GET') {
+          requestedUrls.push(input);
+        }
+        if (input === '/api/recipes' && init?.method === 'GET') {
+          return Promise.resolve(
+            jsonResponse({ recipes: [enriching], server_time: '2026-12-27T12:00:00Z' }),
+          );
+        }
+        if (input === '/api/recipes/enr-poll' && init?.method === 'PATCH') {
+          return new Promise<Response>((resolve) => {
+            resolveFavPatch = resolve;
+          });
+        }
+        if (input.startsWith('/api/recipes?updated_since=') && init?.method === 'GET') {
+          if (!resolveFirstDiff) {
+            return new Promise<Response>((resolve) => {
+              resolveFirstDiff = resolve;
+            });
+          }
+          // Second poll only returns readyFromServer if updated_since <= 12:01:00Z.
+          const since = decodeURIComponent(input.split('updated_since=')[1] ?? '');
+          const list = since <= readyFromServer.updated_at ? [readyFromServer] : [];
+          return Promise.resolve(
+            jsonResponse({ recipes: list, server_time: '2026-12-27T12:05:00Z' }),
+          );
+        }
+        return Promise.resolve(jsonResponse({}, 404));
+      }),
+    );
+
+    const store = new RecipeStore(storage);
+    await store.init();
+    expect(store.lastSyncedAt).toBe('2026-12-27T12:00:00Z');
+
+    // Start favorite PATCH while enriching, then start differential poll that returns ready.
+    const favPromise = store.toggleFavorite('enr-poll');
+    const diff1 = store.syncWithServer({ silent: true });
+
+    await vi.waitFor(() => {
+      expect(resolveFavPatch).not.toBeNull();
+      expect(resolveFirstDiff).not.toBeNull();
+    });
+
+    resolveFavPatch!(jsonResponse({ ...enriching, is_favorite: true, updated_at: '2026-12-27T12:00:30Z' }));
+    await favPromise;
+
+    resolveFirstDiff!(
+      jsonResponse({ recipes: [readyFromServer], server_time: '2026-12-27T12:02:00Z' }),
+    );
+    await diff1;
+
+    // Because enr-poll was skipped by protection, lastSyncedAt must NOT advance past 12:00:00Z.
+    expect(store.lastSyncedAt).toBe('2026-12-27T12:00:00Z');
+    expect(store.recipes[0].status).toBe('enriching');
+
+    // Next differential poll re-queries from 12:00:00Z and picks up the ready status cleanly.
+    await store.syncWithServer({ silent: true });
+    expect(store.recipes[0].status).toBe('ready');
+    expect(store.recipes[0].title).toBe('補完完了レシピ');
+    expect(store.lastSyncedAt).toBe('2026-12-27T12:05:00Z');
+    expect(requestedUrls[2]).toContain('2026-12-27T12%3A00%3A00Z');
+
+    store.destroy();
+  });
+
+  it('survives multiple mutations interrupting async storage.replaceRecipes during full sync', async () => {
+    const inner = createStructuredCloneEnforcingStorage();
+    const r1 = makeRealRecipe({ id: 'st-1', title: '初期1', updated_at: '2026-12-27T10:00:00Z' });
+    const r2 = makeRealRecipe({ id: 'st-2', title: '初期2', updated_at: '2026-12-27T10:01:00Z' });
+
+    let replaceCalls = 0;
+    const replaceResolvers: Array<() => void> = [];
+    const delayedStorage: RecipeStorage = {
+      ...inner,
+      replaceRecipes: async (items) => {
+        replaceCalls += 1;
+        if (replaceCalls >= 2 && replaceCalls <= 3) {
+          await new Promise<void>((resolve) => {
+            replaceResolvers.push(resolve);
+          });
+        }
+        await inner.replaceRecipes(items);
+      },
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string, init?: RequestInit) => {
+        if (input === '/api/recipes' && init?.method === 'GET') {
+          return jsonResponse({ recipes: [r1, r2], server_time: '2026-12-27T12:00:00Z' });
+        }
+        if (input === '/api/recipes/st-1' && init?.method === 'PATCH') {
+          const patch = JSON.parse(String(init.body)) as Record<string, unknown>;
+          return jsonResponse({ ...r1, ...patch, updated_at: '2026-12-27T12:05:00Z' });
+        }
+        if (input === '/api/recipes/st-2' && init?.method === 'DELETE') {
+          return new Response(null, { status: 204 });
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    const store = new RecipeStore(delayedStorage);
+    await store.init();
+
+    // Start a full sync whose replaceRecipes pauses twice while mutations M1 and M2 arrive.
+    const fullSync = store.syncWithServer({ silent: false });
+    await vi.waitFor(() => {
+      expect(replaceResolvers.length).toBe(1);
+    });
+
+    // M1 arrives during first replaceRecipes await.
+    await store.updateRecipe('st-1', { title: '割り込み更新1' });
+    replaceResolvers[0]();
+
+    await vi.waitFor(() => {
+      expect(replaceResolvers.length).toBe(2);
+    });
+
+    // M2 arrives during second replaceRecipes await.
+    await store.removeRecipe('st-2');
+    replaceResolvers[1]();
+
+    await fullSync;
+
+    expect(store.recipes.map((r) => r.id)).toEqual(['st-1']);
+    expect(store.recipes[0].title).toBe('割り込み更新1');
+    expect((await inner.getAllRecipes()).map((r) => r.id)).toEqual(['st-1']);
+    expect((await inner.getRecipe('st-1'))?.title).toBe('割り込み更新1');
+
+    store.destroy();
+  });
+
+  it('does not resurrect rolled-back optimistic state when updateRecipe fails during full-sync replaceRecipes', async () => {
+    const inner = createStructuredCloneEnforcingStorage();
+    const r1 = makeRealRecipe({ id: 'rb-1', title: '元の正常タイトル', updated_at: '2026-12-27T10:00:00Z' });
+
+    let replaceCalls = 0;
+    let resolvePausedReplace: (() => void) | null = null;
+    let rejectPatch: ((err: Error) => void) | null = null;
+
+    const delayedStorage: RecipeStorage = {
+      ...inner,
+      replaceRecipes: async (items) => {
+        replaceCalls += 1;
+        if (replaceCalls === 2) {
+          await new Promise<void>((resolve) => {
+            resolvePausedReplace = resolve;
+          });
+        }
+        await inner.replaceRecipes(items);
+      },
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string, init?: RequestInit) => {
+        if (input === '/api/recipes' && init?.method === 'GET') {
+          return Promise.resolve(
+            jsonResponse({ recipes: [r1], server_time: '2026-12-27T12:00:00Z' }),
+          );
+        }
+        if (input === '/api/recipes/rb-1' && init?.method === 'PATCH') {
+          return new Promise<Response>((_resolve, reject) => {
+            rejectPatch = reject;
+          });
+        }
+        return Promise.resolve(jsonResponse({}, 404));
+      }),
+    );
+
+    const store = new RecipeStore(delayedStorage);
+    await store.init();
+
+    // Start an updateRecipe that optimistically applies '失敗する編集' and hangs on PATCH.
+    const failedUpdate = store.updateRecipe('rb-1', { title: '失敗する編集' });
+    await vi.waitFor(() => {
+      expect(rejectPatch).not.toBeNull();
+    });
+
+    // Start full sync -> pauses inside replaceRecipes holding the optimistic '失敗する編集'.
+    const fullSync = store.syncWithServer({ silent: false });
+    await vi.waitFor(() => {
+      expect(resolvePausedReplace).not.toBeNull();
+    });
+
+    // PATCH fails and rolls back memory & storage to '元の正常タイトル' while replaceRecipes is paused.
+    rejectPatch!(new Error('network error'));
+    await expect(failedUpdate).rejects.toThrow('network error');
+    expect(store.recipes[0].title).toBe('元の正常タイトル');
+
+    // Now release the paused replaceRecipes -> convergence loop must re-run and keep rolled-back title.
+    resolvePausedReplace!();
+    await fullSync;
+
+    expect(store.recipes[0].title).toBe('元の正常タイトル');
+    expect((await inner.getRecipe('rb-1'))?.title).toBe('元の正常タイトル');
 
     store.destroy();
   });

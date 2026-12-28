@@ -545,6 +545,11 @@ a {
   color: var(--sub);
 }
 
+.nav-text-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
 .nav-center-title {
   margin: 0;
   font-size: 15px;
