@@ -18,7 +18,8 @@ use magician_backend::repository::{
     InMemoryRecipeRepository, PgRecipeRepository, RecipeRepository,
 };
 use magician_backend::thumbnail::{
-    FfmpegThumbnailExtractor, NoopThumbnailExtractor, ThumbnailExtractor,
+    FfmpegThumbnailExtractor, HttpOgImageFetcher, NoopOgImageFetcher, NoopThumbnailExtractor,
+    OgImageFetcher, ThumbnailExtractor,
 };
 
 #[tokio::main]
@@ -63,11 +64,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let media_fetcher = Arc::new(HttpMediaFetcher::new(config.media_max_bytes)?);
 
-    let thumbnail_extractor: Arc<dyn ThumbnailExtractor> = if config.auto_cover_thumbnail {
-        Arc::new(FfmpegThumbnailExtractor::default())
+    let (thumbnail_extractor, og_image_fetcher): (
+        Arc<dyn ThumbnailExtractor>,
+        Arc<dyn OgImageFetcher>,
+    ) = if config.auto_cover_thumbnail {
+        (
+            Arc::new(FfmpegThumbnailExtractor::default()),
+            Arc::new(HttpOgImageFetcher::new(config.media_max_bytes)),
+        )
     } else {
         info!("AUTO_COVER_THUMBNAIL is disabled; skipping automatic cover thumbnail extraction");
-        Arc::new(NoopThumbnailExtractor)
+        (
+            Arc::new(NoopThumbnailExtractor),
+            Arc::new(NoopOgImageFetcher),
+        )
     };
 
     let messenger: Arc<dyn InstagramMessenger> = match config.instagram_access_token.clone() {
@@ -79,14 +89,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => Arc::new(NoopInstagramMessenger),
     };
 
-    let pipeline = Arc::new(RecipePipeline::new(
-        Arc::clone(&repo),
-        ai,
-        media_fetcher,
-        thumbnail_extractor,
-        messenger,
-        config.app_base_url.clone(),
-    ));
+    let pipeline = Arc::new(
+        RecipePipeline::new(
+            Arc::clone(&repo),
+            ai,
+            media_fetcher,
+            thumbnail_extractor,
+            messenger,
+            config.app_base_url.clone(),
+        )
+        .with_og_image_fetcher(og_image_fetcher),
+    );
 
     let dispatcher = Arc::new(InProcessDispatcher::new(
         pipeline,

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import { getSafeCoverImage } from '../lib/imageCompress';
   import { isRecipePending } from '../lib/recipeEdit';
   import { formatScaledAmount, scaleAmount } from '../lib/scaling';
@@ -90,31 +90,14 @@
   });
 
   const wakeLock = createWakeLockManager();
-  let wakeLockActive = $state(false);
-  const unsubscribeWakeLock = wakeLock.subscribe((active) => {
-    wakeLockActive = active;
+
+  onMount(() => {
+    void wakeLock.enable({ retryOnVisibility: true });
   });
 
   onDestroy(() => {
-    unsubscribeWakeLock();
     void wakeLock.destroy();
   });
-
-  async function handleToggleWakeLock(): Promise<void> {
-    if (!wakeLock.supported) {
-      onNotify('このブラウザは画面ON固定に対応していません');
-      return;
-    }
-    const wasOn = wakeLock.isDesired() || wakeLock.isActive();
-    const next = await wakeLock.toggle();
-    if (wasOn) {
-      onNotify('画面ON固定をオフにしました');
-    } else if (next) {
-      onNotify('画面ON固定をオンにしました');
-    } else {
-      onNotify('画面ON固定を有効にできませんでした');
-    }
-  }
 
   const baseServings = $derived(normalizeBaseServings(recipe.servings));
   const isPending = $derived(isRecipePending(recipe.status));
@@ -359,36 +342,25 @@
         <p class="detail-summary">{recipe.summary}</p>
       {/if}
 
-      <div class="title-meta-row">
-        <div class="title-meta-left">
-          {#if recipe.cook_time_minutes !== null}
-            <span>約{recipe.cook_time_minutes}分</span>
-          {/if}
-          {#if recipe.is_generated_recipe}
-            <button
-              type="button"
-              class="ai-inline-btn"
-              aria-expanded={showAiNote}
-              onclick={() => (showAiNote = !showAiNote)}
-            >
-              AI再現
-            </button>
-          {/if}
+      {#if recipe.cook_time_minutes !== null || recipe.is_generated_recipe}
+        <div class="title-meta-row">
+          <div class="title-meta-left">
+            {#if recipe.cook_time_minutes !== null}
+              <span>約{recipe.cook_time_minutes}分</span>
+            {/if}
+            {#if recipe.is_generated_recipe}
+              <button
+                type="button"
+                class="ai-inline-btn"
+                aria-expanded={showAiNote}
+                onclick={() => (showAiNote = !showAiNote)}
+              >
+                AI再現
+              </button>
+            {/if}
+          </div>
         </div>
-
-        <button
-          type="button"
-          class="wakelock-toggle"
-          role="switch"
-          aria-checked={wakeLockActive}
-          onclick={handleToggleWakeLock}
-        >
-          <span class="wakelock-label">画面ON固定</span>
-          <span class={wakeLockActive ? 'toggle-track on' : 'toggle-track'} aria-hidden="true">
-            <span class="toggle-thumb"></span>
-          </span>
-        </button>
-      </div>
+      {/if}
 
       {#if recipe.is_generated_recipe && showAiNote}
         <p class="ai-inline-note">
