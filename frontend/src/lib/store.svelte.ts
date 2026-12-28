@@ -590,7 +590,7 @@ export class RecipeStore {
     }
   }
 
-  navigateToRecipe(id: string): void {
+  navigateToRecipe(id: string, options: { skipFetch?: boolean } = {}): void {
     this.selectedRecipeId = id;
     if (!this.isLocked && !this.checkingAuth) {
       void this.loadChecklist(id);
@@ -602,7 +602,7 @@ export class RecipeStore {
       }
       window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
     }
-    if (!this.isLocked && !this.checkingAuth && this.syncState === 'online') {
+    if (!options.skipFetch && !this.isLocked && !this.checkingAuth && this.syncState === 'online') {
       void this.fetchSingleRecipe(id);
     }
   }
@@ -1428,9 +1428,16 @@ export class RecipeStore {
 
     const epoch = this.authEpoch;
     const isStaleAuth = () => this.authEpoch !== epoch || this.isLocked;
-    let created: Recipe;
+    const startMutationSeq = new Map(this.recipeMutationSeq);
+    const startSyncSeq = new Map(this.recipeSyncSeq);
+    const pendingAtStart = new Set(this.pendingMutations.keys());
+
+    let rawRecipe: Recipe;
+    let duplicate: boolean;
     try {
-      created = cloneRecipe(await apiIngestRecipe(payload));
+      const result = await apiIngestRecipe(payload);
+      rawRecipe = cloneRecipe(result.recipe);
+      duplicate = result.duplicate;
     } catch (err) {
       if (!isStaleAuth() && err instanceof ApiError && err.status === 401) {
         this.handleUnauthorized();
@@ -1438,22 +1445,85 @@ export class RecipeStore {
       throw err;
     }
     if (isStaleAuth()) {
-      return created;
+      throw new ApiError('認証が解除されました', 401);
     }
-    this.deletedRecipeIds.delete(created.id);
-    this.clearLocalFieldState(created.id);
-    this.recordServerUpdatedAt(created.id, created.updated_at);
-    this.bumpMutationSeq(created.id);
+
+    if (duplicate) {
+      const id = rawRecipe.id;
+      const isProtected = () =>
+        pendingAtStart.has(id) ||
+        this.hasPendingMutation(id) ||
+        this.getMutationSeq(id) !== (startMutationSeq.get(id) ?? 0);
+      const isStaleSync = () =>
+        this.getSyncSeq(id) !== (startSyncSeq.get(id) ?? 0) ||
+        this.isOlderThanServer(id, rawRecipe.updated_at);
+
+      if (this.deletedRecipeIds.has(id)) {
+        throw new Error('このレシピはすでに削除されています');
+      }
+
+      this.syncState = 'online';
+
+      if (isProtected() || isStaleSync()) {
+        const localCurrent = this.recipes.find((r) => r.id === id);
+        const resultRecipe = localCurrent ? toPlainRecipe(localCurrent) : this.applyProtectedLocalFields(rawRecipe);
+        this.updatePolling();
+        this.showToast('このレシピはすでに登録済みです');
+        if (this.selectedRecipeId !== resultRecipe.id) {
+          this.navigateToRecipe(resultRecipe.id, { skipFetch: true });
+        }
+        return resultRecipe;
+      }
+
+      const recipeToStore = this.applyProtectedLocalFields(rawRecipe);
+      await this.storage.upsertRecipe(recipeToStore);
+      if (isStaleAuth()) {
+        throw new ApiError('認証が解除されました', 401);
+      }
+      if (this.deletedRecipeIds.has(id) || isProtected() || isStaleSync()) {
+        await this.syncStorageWithLocal(id, epoch);
+        if (isStaleAuth()) {
+          throw new ApiError('認証が解除されました', 401);
+        }
+        if (this.deletedRecipeIds.has(id)) {
+          throw new Error('このレシピはすでに削除されています');
+        }
+        const localCurrent = this.recipes.find((r) => r.id === id);
+        const resultRecipe = localCurrent ? toPlainRecipe(localCurrent) : recipeToStore;
+        this.updatePolling();
+        this.showToast('このレシピはすでに登録済みです');
+        if (this.selectedRecipeId !== resultRecipe.id) {
+          this.navigateToRecipe(resultRecipe.id, { skipFetch: true });
+        }
+        return resultRecipe;
+      }
+
+      this.recordServerUpdatedAt(rawRecipe.id, rawRecipe.updated_at);
+      this.bumpSyncSeq(rawRecipe.id);
+      const nonDemo = stripDemoRecipes(this.recipes).map(toPlainRecipe);
+      this.recipes = mergeRecipeList(nonDemo, [recipeToStore]);
+      this.updatePolling();
+      this.showToast('このレシピはすでに登録済みです');
+      if (this.selectedRecipeId !== recipeToStore.id) {
+        this.navigateToRecipe(recipeToStore.id, { skipFetch: true });
+      }
+      return recipeToStore;
+    }
+
+    this.deletedRecipeIds.delete(rawRecipe.id);
+    this.clearLocalFieldState(rawRecipe.id);
+    this.recordServerUpdatedAt(rawRecipe.id, rawRecipe.updated_at);
+    this.bumpMutationSeq(rawRecipe.id);
     const nonDemo = stripDemoRecipes(this.recipes).map(toPlainRecipe);
-    this.recipes = mergeRecipeList(nonDemo, [created]);
-    await this.storage.upsertRecipe(created);
+    this.recipes = mergeRecipeList(nonDemo, [rawRecipe]);
+    await this.storage.upsertRecipe(rawRecipe);
     if (isStaleAuth()) {
-      return created;
+      throw new ApiError('認証が解除されました', 401);
     }
     this.syncState = 'online';
     this.updatePolling();
     this.showToast('レシピの取り込みを開始しました');
-    return created;
+    return rawRecipe;
   }
 
   async loadChecklist(recipeId: string): Promise<void> {

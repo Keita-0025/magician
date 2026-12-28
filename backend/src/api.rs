@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRef, Path, Query, Request, State};
@@ -25,10 +25,12 @@ use uuid::Uuid;
 
 use crate::auth::{issue_session_token, verify_bearer_credentials};
 use crate::config::AppConfig;
+use crate::dedup::{build_manual_ingest_dedup_keys, build_webhook_dedup_keys};
 use crate::domain::{validate_cover_image, Recipe, RecipeFilter, RecipePatch};
 use crate::gemini::TemporaryMedia;
 use crate::instagram::{
-    parse_webhook_payload, verify_signature, verify_webhook_token, ParsedInstagramEvent,
+    parse_webhook_payload, verify_signature, verify_webhook_token, InstagramMessenger,
+    ParsedInstagramEvent,
 };
 use crate::pipeline::{JobDispatcher, PipelineJob};
 use crate::rate_limit::{extract_client_ip, retry_after_seconds, ApiRateLimiters};
@@ -37,11 +39,14 @@ use crate::repository::{RecipeRepository, RepoError};
 const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
 const OWNER_ID_HEADER: &str = "x-owner-id";
 const SIGNATURE_HEADER: &str = "x-hub-signature-256";
+const DUPLICATE_HEADER: &str = "x-recipe-duplicate";
+const DUPLICATE_REPLY_TIMEOUT_SECS: u64 = 5;
 
 #[derive(Clone)]
 pub struct AppState {
     pub repo: Arc<dyn RecipeRepository>,
     pub dispatcher: Arc<dyn JobDispatcher>,
+    pub messenger: Arc<dyn InstagramMessenger>,
     pub config: Arc<AppConfig>,
 }
 
@@ -133,6 +138,7 @@ impl From<RepoError> for ApiError {
         match err {
             RepoError::Validation(v) => Self::bad_request(v.to_string()),
             RepoError::Conflict(msg) => Self::conflict(msg),
+            RepoError::DuplicateRecipe => Self::conflict("duplicate recipe"),
             other => {
                 error!(error = %other, "repository operation failed");
                 Self::internal("internal storage error")
@@ -513,7 +519,11 @@ fn build_cors_layer(allowed_origins: &[String], app_base_url: &str) -> CorsLayer
             ACCEPT,
             HeaderName::from_static(OWNER_ID_HEADER),
         ])
-        .expose_headers([CONTENT_TYPE, RETRY_AFTER])
+        .expose_headers([
+            CONTENT_TYPE,
+            RETRY_AFTER,
+            HeaderName::from_static(DUPLICATE_HEADER),
+        ])
 }
 
 fn extract_owner_id(headers: &HeaderMap, config: &AppConfig) -> String {
@@ -566,6 +576,49 @@ async fn instagram_webhook_verify(
     }
 }
 
+async fn notify_duplicate_dm(
+    state: &AppState,
+    recipient_id: &str,
+    existing: &Recipe,
+    deadline: Instant,
+) {
+    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        warn!(
+            recipe_id = %existing.id,
+            recipient_id,
+            "duplicate DM reply budget exhausted for webhook batch; skipping DM"
+        );
+        return;
+    };
+    let base = state.config.app_base_url.trim_end_matches('/');
+    let recipe_url = format!("{base}/#/recipes/{}", existing.id);
+    match tokio::time::timeout(
+        remaining,
+        state
+            .messenger
+            .send_duplicate_recipe_reply(recipient_id, &existing.title, &recipe_url),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            warn!(
+                recipe_id = %existing.id,
+                recipient_id,
+                error = %err,
+                "failed to send Instagram duplicate recipe DM reply"
+            );
+        }
+        Err(_) => {
+            warn!(
+                recipe_id = %existing.id,
+                recipient_id,
+                "timed out sending Instagram duplicate recipe DM reply"
+            );
+        }
+    }
+}
+
 async fn instagram_webhook_receive(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -587,6 +640,8 @@ async fn instagram_webhook_receive(
         .map_err(|e| ApiError::bad_request(format!("malformed webhook payload: {e}")))?;
 
     let mut queued: usize = 0;
+    let mut skipped_duplicates: usize = 0;
+    let dm_batch_deadline = Instant::now() + Duration::from_secs(DUPLICATE_REPLY_TIMEOUT_SECS);
 
     for event in events {
         match event {
@@ -619,26 +674,139 @@ async fn instagram_webhook_receive(
                     }
                 }
 
-                let placeholder_title = derive_placeholder_title(msg.caption.as_deref());
-                let recipe = Recipe::new_processing(
-                    owner_id.clone(),
-                    placeholder_title,
-                    msg.source_url.clone(),
-                    msg.source_author.clone(),
-                )
-                .with_source_message_id(source_mid);
+                let dedup_keys = build_webhook_dedup_keys(
+                    msg.source_content_id.as_deref(),
+                    msg.source_url.as_deref(),
+                    msg.caption.as_deref(),
+                    msg.source_author.as_deref(),
+                );
 
-                let created = match state.repo.create(recipe).await {
-                    Ok(created) => created,
-                    Err(RepoError::DuplicateSourceMessage(mid)) => {
+                if let Some(existing) = state
+                    .repo
+                    .find_active_duplicate(&owner_id, &dedup_keys)
+                    .await?
+                {
+                    if source_mid.is_some()
+                        && existing.source_message_id.as_deref() == source_mid.as_deref()
+                    {
                         info!(
                             owner_id,
-                            mid,
-                            "skipping concurrently-inserted duplicate Instagram webhook message"
+                            mid = source_mid.as_deref().unwrap_or(""),
+                            existing_recipe_id = %existing.id,
+                            "skipping duplicate Instagram webhook message"
                         );
                         continue;
                     }
-                    Err(err) => return Err(err.into()),
+                    info!(
+                        owner_id,
+                        existing_recipe_id = %existing.id,
+                        mid = source_mid.as_deref().unwrap_or(""),
+                        "skipping duplicate Instagram recipe submission"
+                    );
+                    notify_duplicate_dm(&state, &msg.sender_id, &existing, dm_batch_deadline).await;
+                    skipped_duplicates += 1;
+                    continue;
+                }
+
+                let placeholder_title = derive_placeholder_title(msg.caption.as_deref());
+                let mut created_opt = None;
+                let mut skip_event = false;
+                for attempt in 0..2 {
+                    let recipe = Recipe::new_processing(
+                        owner_id.clone(),
+                        placeholder_title.clone(),
+                        msg.source_url.clone(),
+                        msg.source_author.clone(),
+                    )
+                    .with_source_message_id(source_mid.clone())
+                    .with_dedup_keys(dedup_keys.clone());
+
+                    match state.repo.create(recipe).await {
+                        Ok(created) => {
+                            created_opt = Some(created);
+                            break;
+                        }
+                        Err(RepoError::DuplicateSourceMessage(mid)) => {
+                            info!(
+                                owner_id,
+                                mid,
+                                "skipping concurrently-inserted duplicate Instagram webhook message"
+                            );
+                            skip_event = true;
+                            break;
+                        }
+                        Err(RepoError::DuplicateRecipe) => {
+                            // PostgreSQL does not guarantee which unique index triggers 23505 first
+                            // when a concurrent same-mid redelivery collides with both mid and dedup
+                            // indexes. Always check mid first so redeliveries stay silent.
+                            if let Some(ref mid) = source_mid {
+                                if state
+                                    .repo
+                                    .find_by_source_message_id(&owner_id, mid)
+                                    .await?
+                                    .is_some()
+                                {
+                                    info!(
+                                        owner_id,
+                                        mid,
+                                        "skipping concurrently-inserted duplicate Instagram webhook message"
+                                    );
+                                    skip_event = true;
+                                    break;
+                                }
+                            }
+                            if let Some(existing) = state
+                                .repo
+                                .find_active_duplicate(&owner_id, &dedup_keys)
+                                .await?
+                            {
+                                if source_mid.is_some()
+                                    && existing.source_message_id.as_deref()
+                                        == source_mid.as_deref()
+                                {
+                                    info!(
+                                        owner_id,
+                                        mid = source_mid.as_deref().unwrap_or(""),
+                                        "skipping concurrently-inserted duplicate Instagram webhook message"
+                                    );
+                                    skip_event = true;
+                                    break;
+                                }
+                                info!(
+                                    owner_id,
+                                    mid = source_mid.as_deref().unwrap_or(""),
+                                    existing_recipe_id = %existing.id,
+                                    "skipping concurrently-inserted duplicate Instagram recipe submission"
+                                );
+                                notify_duplicate_dm(
+                                    &state,
+                                    &msg.sender_id,
+                                    &existing,
+                                    dm_batch_deadline,
+                                )
+                                .await;
+                                skipped_duplicates += 1;
+                                skip_event = true;
+                                break;
+                            }
+                            if attempt == 1 {
+                                warn!(
+                                    owner_id,
+                                    mid = source_mid.as_deref().unwrap_or(""),
+                                    "duplicate recipe conflict remained unresolved after retry"
+                                );
+                                skip_event = true;
+                                break;
+                            }
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+                if skip_event {
+                    continue;
+                }
+                let Some(created) = created_opt else {
+                    continue;
                 };
 
                 let job = PipelineJob {
@@ -674,13 +842,20 @@ async fn instagram_webhook_receive(
         }
     }
 
-    Ok((
-        StatusCode::OK,
-        Json(json!({
+    let body = if skipped_duplicates > 0 {
+        json!({
+            "status": "accepted",
+            "queued": queued,
+            "skipped_duplicates": skipped_duplicates
+        })
+    } else {
+        json!({
             "status": "accepted",
             "queued": queued
-        })),
-    ))
+        })
+    };
+
+    Ok((StatusCode::OK, Json(body)))
 }
 
 #[derive(Debug, Serialize)]
@@ -730,11 +905,20 @@ struct IngestRecipeRequest {
     cover_image: Option<String>,
 }
 
+fn duplicate_recipe_response(existing: Recipe) -> Response {
+    let mut resp = (StatusCode::OK, Json(existing)).into_response();
+    resp.headers_mut().insert(
+        HeaderName::from_static(DUPLICATE_HEADER),
+        HeaderValue::from_static("true"),
+    );
+    resp
+}
+
 async fn ingest_recipe(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(payload): Json<IngestRecipeRequest>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
     let caption = clean_opt(payload.caption);
     let source_url = clean_opt(payload.source_url);
     let source_author = clean_opt(payload.source_author);
@@ -763,15 +947,66 @@ async fn ingest_recipe(
     };
 
     let owner_id = extract_owner_id(&headers, &state.config);
+    let dedup_keys = build_manual_ingest_dedup_keys(
+        source_url.as_deref(),
+        caption.as_deref(),
+        source_author.as_deref(),
+        inline_media.as_ref().map(|m| m.bytes.as_slice()),
+    );
+
+    if let Some(existing) = state
+        .repo
+        .find_active_duplicate(&owner_id, &dedup_keys)
+        .await?
+    {
+        info!(
+            owner_id,
+            existing_recipe_id = %existing.id,
+            "returning existing recipe for duplicate manual ingest"
+        );
+        return Ok(duplicate_recipe_response(existing));
+    }
+
     let placeholder_title = derive_placeholder_title(caption.as_deref());
-    let recipe = Recipe::new_processing(
-        owner_id.clone(),
-        placeholder_title,
-        source_url.clone(),
-        source_author.clone(),
-    )
-    .with_cover_image(cover_image);
-    let created = state.repo.create(recipe).await?;
+    let mut created = None;
+    for attempt in 0..2 {
+        let recipe = Recipe::new_processing(
+            owner_id.clone(),
+            placeholder_title.clone(),
+            source_url.clone(),
+            source_author.clone(),
+        )
+        .with_dedup_keys(dedup_keys.clone())
+        .with_cover_image(cover_image.clone());
+
+        match state.repo.create(recipe).await {
+            Ok(rec) => {
+                created = Some(rec);
+                break;
+            }
+            Err(RepoError::DuplicateRecipe) => {
+                if let Some(existing) = state
+                    .repo
+                    .find_active_duplicate(&owner_id, &dedup_keys)
+                    .await?
+                {
+                    info!(
+                        owner_id,
+                        existing_recipe_id = %existing.id,
+                        "returning concurrently-inserted duplicate recipe for manual ingest"
+                    );
+                    return Ok(duplicate_recipe_response(existing));
+                }
+                if attempt == 1 {
+                    return Err(ApiError::conflict(
+                        "duplicate recipe submission conflicted; please retry",
+                    ));
+                }
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    let created = created.ok_or_else(|| ApiError::internal("failed to create recipe"))?;
 
     let job = PipelineJob {
         recipe_id: created.id,
@@ -798,7 +1033,7 @@ async fn ingest_recipe(
         return Err(ApiError::internal("failed to queue recipe extraction job"));
     }
 
-    Ok((StatusCode::ACCEPTED, Json(created)))
+    Ok((StatusCode::ACCEPTED, Json(created)).into_response())
 }
 
 async fn patch_recipe(

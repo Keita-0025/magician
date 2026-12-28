@@ -94,6 +94,7 @@ pub enum MediaKind {
 pub struct InstagramMessageEvent {
     pub sender_id: String,
     pub mid: Option<String>,
+    pub source_content_id: Option<String>,
     pub caption: Option<String>,
     pub source_url: Option<String>,
     pub media_url: Option<String>,
@@ -204,6 +205,7 @@ pub fn parse_webhook_payload(raw_bytes: &[u8]) -> Result<Vec<ParsedInstagramEven
                     events.push(ParsedInstagramEvent::Message(InstagramMessageEvent {
                         sender_id,
                         mid: message.mid,
+                        source_content_id: None,
                         caption: Some(text_val),
                         source_url,
                         media_url: None,
@@ -253,6 +255,10 @@ fn build_attachment_event(
     let raw_url = clean_non_empty(payload.url.as_deref());
     let permalink = clean_non_empty(payload.permalink.as_deref());
     let explicit_media_url = clean_non_empty(payload.media_url.as_deref());
+    let source_content_id = crate::dedup::extract_instagram_content_id(
+        payload.reel_video_id.as_ref(),
+        payload.ig_post_media_id.as_ref(),
+    );
 
     let source_author = clean_non_empty(payload.author.as_deref())
         .or_else(|| clean_non_empty(payload.owner_username.as_deref()))
@@ -307,6 +313,7 @@ fn build_attachment_event(
     Some(InstagramMessageEvent {
         sender_id: sender_id.to_string(),
         mid: mid.map(ToOwned::to_owned),
+        source_content_id,
         caption,
         source_url,
         media_url,
@@ -535,6 +542,13 @@ pub trait InstagramMessenger: Send + Sync {
         title: &str,
         recipe_url: &str,
     ) -> Result<(), String>;
+
+    async fn send_duplicate_recipe_reply(
+        &self,
+        recipient_id: &str,
+        title: &str,
+        recipe_url: &str,
+    ) -> Result<(), String>;
 }
 
 /// No-op messenger used when `INSTAGRAM_ACCESS_TOKEN` is not configured.
@@ -555,9 +569,22 @@ impl InstagramMessenger for NoopInstagramMessenger {
         );
         Ok(())
     }
+
+    async fn send_duplicate_recipe_reply(
+        &self,
+        recipient_id: &str,
+        title: &str,
+        recipe_url: &str,
+    ) -> Result<(), String> {
+        debug!(
+            recipient_id,
+            title, recipe_url, "INSTAGRAM_ACCESS_TOKEN not configured; skipping duplicate DM reply"
+        );
+        Ok(())
+    }
 }
 
-/// Sends recipe completion notifications back to the user via the Meta Graph API.
+/// Sends recipe notifications back to the user via the Meta Graph API.
 pub struct MetaInstagramMessenger {
     http: reqwest::Client,
     access_token: String,
@@ -581,22 +608,12 @@ impl MetaInstagramMessenger {
             graph_api_base: graph_api_base.trim_end_matches('/').to_string(),
         }
     }
-}
 
-#[async_trait]
-impl InstagramMessenger for MetaInstagramMessenger {
-    async fn send_recipe_reply(
-        &self,
-        recipient_id: &str,
-        title: &str,
-        recipe_url: &str,
-    ) -> Result<(), String> {
+    async fn send_text_message(&self, recipient_id: &str, text: String) -> Result<(), String> {
         let endpoint = format!("{}/me/messages", self.graph_api_base);
         let body = serde_json::json!({
             "recipient": { "id": recipient_id },
-            "message": {
-                "text": format!("レシピをまとめました！\n「{title}」\n{recipe_url}")
-            }
+            "message": { "text": text }
         });
 
         let response = self
@@ -615,5 +632,28 @@ impl InstagramMessenger for MetaInstagramMessenger {
         }
 
         Ok(())
+    }
+}
+
+#[async_trait]
+impl InstagramMessenger for MetaInstagramMessenger {
+    async fn send_recipe_reply(
+        &self,
+        recipient_id: &str,
+        title: &str,
+        recipe_url: &str,
+    ) -> Result<(), String> {
+        let text = format!("レシピをまとめました！\n「{title}」\n{recipe_url}");
+        self.send_text_message(recipient_id, text).await
+    }
+
+    async fn send_duplicate_recipe_reply(
+        &self,
+        recipient_id: &str,
+        title: &str,
+        recipe_url: &str,
+    ) -> Result<(), String> {
+        let text = format!("この投稿はすでにレシピ登録済みです！\n「{title}」\n{recipe_url}");
+        self.send_text_message(recipient_id, text).await
     }
 }

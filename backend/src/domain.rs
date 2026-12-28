@@ -104,6 +104,12 @@ pub struct Recipe {
     pub source_author: Option<String>,
     #[serde(skip_serializing, default)]
     pub source_message_id: Option<String>,
+    #[serde(skip_serializing, default)]
+    pub source_content_id: Option<String>,
+    #[serde(skip_serializing, default)]
+    pub normalized_source_url: Option<String>,
+    #[serde(skip_serializing, default)]
+    pub source_fingerprint: Option<String>,
     #[serde(default)]
     pub cover_image: Option<String>,
     pub is_generated_recipe: bool,
@@ -144,6 +150,9 @@ impl Recipe {
             source_url,
             source_author,
             source_message_id: None,
+            source_content_id: None,
+            normalized_source_url: None,
+            source_fingerprint: None,
             cover_image: None,
             is_generated_recipe: false,
             is_favorite: false,
@@ -157,6 +166,13 @@ impl Recipe {
 
     pub fn with_source_message_id(mut self, source_message_id: Option<String>) -> Self {
         self.source_message_id = source_message_id;
+        self
+    }
+
+    pub fn with_dedup_keys(mut self, keys: crate::dedup::SourceDedupKeys) -> Self {
+        self.source_content_id = keys.source_content_id;
+        self.normalized_source_url = keys.normalized_source_url;
+        self.source_fingerprint = keys.source_fingerprint;
         self
     }
 

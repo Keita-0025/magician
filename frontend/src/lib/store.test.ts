@@ -1981,4 +1981,212 @@ describe('RecipeStore', () => {
     expect(offlineAfterRevoke.recipes.some((r) => r.id === 'race-auth-1')).toBe(false);
     offlineAfterRevoke.destroy();
   });
+
+  it('updates list, shows duplicate toast, and navigates to existing recipe on 200 X-Recipe-Duplicate ingest response', async () => {
+    const storage = createStructuredCloneEnforcingStorage();
+    const existingOld = makeRealRecipe({
+      id: 'existing-1',
+      title: '元のトマトパスタ',
+      status: 'processing',
+      updated_at: '2026-12-27T10:00:00Z',
+    });
+    const existingLatest = makeRealRecipe({
+      id: 'existing-1',
+      title: '完成版トマトパスタ',
+      status: 'ready',
+      updated_at: '2026-12-27T10:05:00Z',
+    });
+    const newlyCreated = makeRealRecipe({
+      id: 'new-2',
+      title: 'レシピを解析中...',
+      status: 'processing',
+      updated_at: '2026-12-27T10:10:00Z',
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string, init?: RequestInit) => {
+        if (input === '/api/auth/status') {
+          return jsonResponse({ auth_required: false, authenticated: true });
+        }
+        if (input === '/api/recipes' && init?.method === 'GET') {
+          return jsonResponse({
+            recipes: [existingOld],
+            server_time: '2026-12-27T10:01:00Z',
+          });
+        }
+        if (input === '/api/recipes/existing-1' && init?.method === 'GET') {
+          return jsonResponse(existingLatest);
+        }
+        if (input === '/api/recipes/ingest' && init?.method === 'POST') {
+          const body = JSON.parse(String(init.body)) as { source_url?: string };
+          if (body.source_url?.includes('DUP')) {
+            return new Response(JSON.stringify(existingLatest), {
+              status: 200,
+              headers: {
+                'content-type': 'application/json',
+                'x-recipe-duplicate': 'true',
+              },
+            });
+          }
+          return new Response(JSON.stringify(newlyCreated), {
+            status: 202,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    const store = new RecipeStore(storage);
+    await store.init();
+    expect(store.recipes).toHaveLength(1);
+    expect(store.recipes[0].title).toBe('元のトマトパスタ');
+
+    // Duplicate ingest returns existing recipe with 200 + X-Recipe-Duplicate: true.
+    const dupReturned = await store.submitIngest({
+      source_url: 'https://www.instagram.com/reel/DUP/?igsh=xyz',
+    });
+    expect(dupReturned.id).toBe('existing-1');
+    expect(dupReturned.title).toBe('完成版トマトパスタ');
+    expect(store.recipes).toHaveLength(1);
+    expect(store.recipes[0].title).toBe('完成版トマトパスタ');
+    expect((await storage.getRecipe('existing-1'))?.title).toBe('完成版トマトパスタ');
+    expect(store.toastMessage).toBe('このレシピはすでに登録済みです');
+    expect(store.selectedRecipeId).toBe('existing-1');
+
+    // Normal 202 ingest keeps existing creation flow and toast.
+    const created = await store.submitIngest({
+      source_url: 'https://www.instagram.com/reel/NEW/',
+    });
+    expect(created.id).toBe('new-2');
+    expect(store.recipes).toHaveLength(2);
+    expect(store.toastMessage).toBe('レシピの取り込みを開始しました');
+
+    store.destroy();
+  });
+
+  it('protects in-flight edits, deletions, and auth lock during duplicate submitIngest and keeps demo mode intact', async () => {
+    const storage = createStructuredCloneEnforcingStorage();
+    const initial = makeRealRecipe({
+      id: 'dup-race-1',
+      title: '初期タイトル',
+      memo: '',
+      updated_at: '2026-12-27T10:00:00Z',
+    });
+
+    let resolvePatch: ((res: Response) => void) | null = null;
+    let resolveDupIngest: ((res: Response) => void) | null = null;
+    let resolveLockedIngest: ((res: Response) => void) | null = null;
+    let ingestCall = 0;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string, init?: RequestInit) => {
+        if (input === '/api/auth/status') {
+          return Promise.resolve(jsonResponse({ auth_required: false, authenticated: true }));
+        }
+        if (input === '/api/recipes' && init?.method === 'GET') {
+          return Promise.resolve(
+            jsonResponse({ recipes: [initial], server_time: '2026-12-27T10:01:00Z' }),
+          );
+        }
+        if (input === '/api/recipes/dup-race-1' && init?.method === 'PATCH') {
+          return new Promise<Response>((resolve) => {
+            resolvePatch = resolve;
+          });
+        }
+        if (input === '/api/recipes/dup-race-1' && init?.method === 'DELETE') {
+          return Promise.resolve(new Response(null, { status: 204 }));
+        }
+        if (input === '/api/recipes/ingest' && init?.method === 'POST') {
+          ingestCall += 1;
+          if (ingestCall === 1) {
+            return new Promise<Response>((resolve) => {
+              resolveDupIngest = resolve;
+            });
+          }
+          if (ingestCall === 2) {
+            return Promise.resolve(
+              new Response(JSON.stringify(initial), {
+                status: 200,
+                headers: { 'content-type': 'application/json', 'x-recipe-duplicate': 'true' },
+              }),
+            );
+          }
+          return new Promise<Response>((resolve) => {
+            resolveLockedIngest = resolve;
+          });
+        }
+        return Promise.resolve(jsonResponse({}, 404));
+      }),
+    );
+
+    const store = new RecipeStore(storage);
+    await store.init();
+
+    // 1. In-flight updateRecipe must NOT be clobbered or broken by a concurrent duplicate ingest response.
+    const patchPromise = store.updateRecipe('dup-race-1', { title: '編集中タイトル' });
+    const dupPromise = store.submitIngest({ source_url: 'https://www.instagram.com/reel/RACE1/' });
+    resolveDupIngest!(
+      new Response(JSON.stringify(initial), {
+        status: 200,
+        headers: { 'content-type': 'application/json', 'x-recipe-duplicate': 'true' },
+      }),
+    );
+    const dupResult = await dupPromise;
+    expect(dupResult.title).toBe('編集中タイトル');
+    expect(store.recipes[0].title).toBe('編集中タイトル');
+
+    resolvePatch!(
+      jsonResponse({
+        ...initial,
+        title: '編集中タイトル',
+        updated_at: '2026-12-27T10:05:00Z',
+      }),
+    );
+    await patchPromise;
+    expect(store.recipes[0].title).toBe('編集中タイトル');
+    expect((await storage.getRecipe('dup-race-1'))?.title).toBe('編集中タイトル');
+
+    // 2. Deleted recipe must NOT be resurrected by a duplicate ingest response.
+    await store.removeRecipe('dup-race-1');
+    await expect(
+      store.submitIngest({ source_url: 'https://www.instagram.com/reel/RACE1/' }),
+    ).rejects.toThrow('このレシピはすでに削除されています');
+    expect(store.recipes).toEqual([]);
+    expect(await storage.getRecipe('dup-race-1')).toBeNull();
+
+    // 3. Locking during submitIngest must reject and not mutate state or navigate.
+    const lockedIngest = store.submitIngest({ source_url: 'https://www.instagram.com/reel/LOCK/' });
+    await store.lock();
+    resolveLockedIngest!(
+      new Response(JSON.stringify(initial), {
+        status: 200,
+        headers: { 'content-type': 'application/json', 'x-recipe-duplicate': 'true' },
+      }),
+    );
+    await expect(lockedIngest).rejects.toThrow('認証が解除されました');
+    expect(store.isLocked).toBe(true);
+    expect(store.selectedRecipeId).toBeNull();
+    expect(store.recipes).toEqual([]);
+    store.destroy();
+
+    // 4. Demo mode submitIngest remains functional and strictly in-memory.
+    const demoStorage = createStructuredCloneEnforcingStorage();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new TypeError('Offline');
+      }),
+    );
+    const demoStore = new RecipeStore(demoStorage);
+    await demoStore.init();
+    expect(demoStore.syncState).toBe('demo');
+    const demoAdded = await demoStore.submitIngest({ caption: 'デモ用オムライス' });
+    expect(demoAdded.title).toContain('デモ用オムライス');
+    expect(demoStore.toastMessage).toBe('デモモードでレシピを追加しました');
+    expect(await demoStorage.getAllRecipes()).toEqual([]);
+    demoStore.destroy();
+  });
 });
