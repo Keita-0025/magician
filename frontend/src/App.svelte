@@ -2,10 +2,68 @@
   import { onDestroy, onMount } from 'svelte';
   import IngestModal from './components/IngestModal.svelte';
   import RecipeDetail from './components/RecipeDetail.svelte';
+  import RecipeEditor from './components/RecipeEditor.svelte';
   import RecipeList from './components/RecipeList.svelte';
+  import { canEditRecipe, shouldCloseEditSession } from './lib/recipeEdit';
   import { recipeStore } from './lib/store.svelte';
 
   let ingestOpen = $state(false);
+  let editingRecipeId = $state<string | null>(null);
+  let unsavedMemo = $state<{ recipeId: string; memo: string } | null>(null);
+  let editSessionSeq = 0;
+
+  $effect(() => {
+    const selectedId = recipeStore.selectedRecipeId;
+    const selectedRecipe = recipeStore.selectedRecipe;
+    if (!selectedId || !selectedRecipe || (editingRecipeId && editingRecipeId !== selectedId)) {
+      if (editingRecipeId !== null) {
+        editSessionSeq += 1;
+        editingRecipeId = null;
+      }
+    }
+    if (unsavedMemo && (!selectedId || !selectedRecipe || unsavedMemo.recipeId !== selectedId)) {
+      unsavedMemo = null;
+    }
+  });
+
+  const isEditing = $derived(
+    Boolean(
+      editingRecipeId &&
+        recipeStore.selectedRecipe &&
+        editingRecipeId === recipeStore.selectedRecipe.id,
+    ),
+  );
+
+  function scrollTopInstant(): void {
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+    }
+  }
+
+  function enterEditMode(id: string, draftMemo?: string): void {
+    const target = recipeStore.recipes.find((r) => r.id === id);
+    if (!canEditRecipe(target)) {
+      recipeStore.showToast('AI解析が完了するまで編集できません');
+      return;
+    }
+    if (draftMemo !== undefined) {
+      unsavedMemo = { recipeId: id, memo: draftMemo };
+    } else if (unsavedMemo?.recipeId === id) {
+      unsavedMemo = null;
+    }
+    editSessionSeq += 1;
+    editingRecipeId = id;
+    scrollTopInstant();
+  }
+
+  function exitEditMode(options: { clearUnsavedMemo?: boolean } = {}): void {
+    if (options.clearUnsavedMemo && editingRecipeId && unsavedMemo?.recipeId === editingRecipeId) {
+      unsavedMemo = null;
+    }
+    editSessionSeq += 1;
+    editingRecipeId = null;
+    scrollTopInstant();
+  }
 
   onMount(() => {
     void recipeStore.init();
@@ -19,19 +77,51 @@
 <div class="app-shell">
   {#if recipeStore.selectedRecipeId}
     {#if recipeStore.selectedRecipe}
-      <RecipeDetail
-        recipe={recipeStore.selectedRecipe}
-        checklist={recipeStore.checklist}
-        onBack={() => recipeStore.navigateToList()}
-        onToggleFavorite={(id) => void recipeStore.toggleFavorite(id)}
-        onSaveMemo={(id, memo) => recipeStore.saveMemo(id, memo)}
-        onDelete={(id) => recipeStore.removeRecipe(id)}
-        onToggleIngredient={(id, idx) => void recipeStore.toggleIngredientCheck(id, idx)}
-        onResetIngredients={(id) => void recipeStore.resetIngredientChecks(id)}
-        onToggleStep={(id, order) => void recipeStore.toggleStepComplete(id, order)}
-        onResetSteps={(id) => void recipeStore.resetStepCompletes(id)}
-        onNotify={(msg) => recipeStore.showToast(msg)}
-      />
+      {#if isEditing}
+        <RecipeEditor
+          recipe={recipeStore.selectedRecipe}
+          initialMemo={
+            unsavedMemo?.recipeId === recipeStore.selectedRecipe.id ? unsavedMemo.memo : null
+          }
+          onCancel={() => exitEditMode()}
+          onCloseClean={() => exitEditMode({ clearUnsavedMemo: true })}
+          onSave={async (id, patch) => {
+            const startedSessionSeq = editSessionSeq;
+            await recipeStore.updateRecipe(id, patch);
+            if (shouldCloseEditSession(editSessionSeq, startedSessionSeq, editingRecipeId, id)) {
+              exitEditMode({ clearUnsavedMemo: true });
+            }
+          }}
+        />
+      {:else}
+        <RecipeDetail
+          recipe={recipeStore.selectedRecipe}
+          checklist={recipeStore.checklist}
+          unsavedMemo={
+            unsavedMemo?.recipeId === recipeStore.selectedRecipe.id ? unsavedMemo.memo : null
+          }
+          onBack={() => recipeStore.navigateToList()}
+          onEdit={(draftMemo) => {
+            if (recipeStore.selectedRecipe) {
+              enterEditMode(recipeStore.selectedRecipe.id, draftMemo);
+            }
+          }}
+          onToggleFavorite={(id) => void recipeStore.toggleFavorite(id)}
+          onSaveMemo={async (id, memo) => {
+            const ok = await recipeStore.saveMemo(id, memo);
+            if (ok && unsavedMemo?.recipeId === id) {
+              unsavedMemo = null;
+            }
+            return ok;
+          }}
+          onDelete={(id) => recipeStore.removeRecipe(id)}
+          onToggleIngredient={(id, idx) => void recipeStore.toggleIngredientCheck(id, idx)}
+          onResetIngredients={(id) => void recipeStore.resetIngredientChecks(id)}
+          onToggleStep={(id, order) => void recipeStore.toggleStepComplete(id, order)}
+          onResetSteps={(id) => void recipeStore.resetStepCompletes(id)}
+          onNotify={(msg) => recipeStore.showToast(msg)}
+        />
+      {/if}
     {:else if !recipeStore.booted || recipeStore.loadingDetail || recipeStore.syncState === 'idle' || recipeStore.syncState === 'syncing'}
       <div class="detail-fallback">
         <p>レシピを読み込んでいます...</p>
@@ -42,7 +132,7 @@
         <p>削除されたか、リンクが正しくない可能性があります。</p>
         <button
           type="button"
-          class="btn-primary"
+          class="accent-btn"
           onclick={() => recipeStore.navigateToList()}
         >
           レシピ一覧へ戻る
@@ -62,7 +152,6 @@
       onTagSelect={(tag) => (recipeStore.activeTag = tag)}
       onFavoritesToggle={(only) => (recipeStore.favoritesOnly = only)}
       onSelectRecipe={(id) => recipeStore.navigateToRecipe(id)}
-      onToggleFavorite={(id) => void recipeStore.toggleFavorite(id)}
       onOpenIngest={() => (ingestOpen = true)}
       onRefresh={() => void recipeStore.syncWithServer({ silent: false })}
     />

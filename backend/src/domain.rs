@@ -1,12 +1,16 @@
 use std::fmt;
 use std::str::FromStr;
 
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
+use url::Url;
 use uuid::Uuid;
 
 pub const DEFAULT_SERVINGS: f64 = 2.0;
+pub const MAX_COVER_IMAGE_LEN: usize = 300_000;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ValidationError {
@@ -18,6 +22,8 @@ pub enum ValidationError {
     InvalidCookTime,
     #[error("ingredient amount must be a finite non-negative number")]
     InvalidIngredientAmount,
+    #[error("cover_image must be an https:// URL or a base64 jpeg/png/webp data URL within {MAX_COVER_IMAGE_LEN} characters")]
+    InvalidCoverImage,
     #[error("invalid recipe status: {0}")]
     InvalidStatus(String),
 }
@@ -98,6 +104,8 @@ pub struct Recipe {
     pub source_author: Option<String>,
     #[serde(skip_serializing, default)]
     pub source_message_id: Option<String>,
+    #[serde(default)]
+    pub cover_image: Option<String>,
     pub is_generated_recipe: bool,
     pub is_favorite: bool,
     pub memo: String,
@@ -136,6 +144,7 @@ impl Recipe {
             source_url,
             source_author,
             source_message_id: None,
+            cover_image: None,
             is_generated_recipe: false,
             is_favorite: false,
             memo: String::new(),
@@ -148,6 +157,11 @@ impl Recipe {
 
     pub fn with_source_message_id(mut self, source_message_id: Option<String>) -> Self {
         self.source_message_id = source_message_id;
+        self
+    }
+
+    pub fn with_cover_image(mut self, cover_image: Option<String>) -> Self {
+        self.cover_image = cover_image;
         self
     }
 }
@@ -193,9 +207,92 @@ pub struct RecipePatch {
     pub is_favorite: Option<bool>,
     #[serde(default)]
     pub memo: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub cover_image: Option<Option<String>>,
+}
+
+pub fn validate_cover_image(raw: &str) -> Result<String, ValidationError> {
+    if raw.chars().any(char::is_control) {
+        return Err(ValidationError::InvalidCoverImage);
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_COVER_IMAGE_LEN {
+        return Err(ValidationError::InvalidCoverImage);
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(ValidationError::InvalidCoverImage);
+    }
+
+    if trimmed
+        .get(..8)
+        .is_some_and(|head| head.eq_ignore_ascii_case("https://"))
+    {
+        let parsed = Url::parse(trimmed).map_err(|_| ValidationError::InvalidCoverImage)?;
+        if parsed.scheme() != "https"
+            || !parsed.has_host()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return Err(ValidationError::InvalidCoverImage);
+        }
+        let normalized = parsed.to_string();
+        if normalized.len() > MAX_COVER_IMAGE_LEN {
+            return Err(ValidationError::InvalidCoverImage);
+        }
+        return Ok(normalized);
+    }
+
+    let Some((prefix, payload)) = trimmed.split_once(',') else {
+        return Err(ValidationError::InvalidCoverImage);
+    };
+    let normalized_prefix = prefix.to_ascii_lowercase();
+    if !matches!(
+        normalized_prefix.as_str(),
+        "data:image/jpeg;base64" | "data:image/png;base64" | "data:image/webp;base64"
+    ) {
+        return Err(ValidationError::InvalidCoverImage);
+    }
+    if payload.is_empty() {
+        return Err(ValidationError::InvalidCoverImage);
+    }
+    let decoded = BASE64_STANDARD
+        .decode(payload)
+        .map_err(|_| ValidationError::InvalidCoverImage)?;
+    if !has_valid_image_magic(&normalized_prefix, &decoded) {
+        return Err(ValidationError::InvalidCoverImage);
+    }
+
+    let normalized = format!("{normalized_prefix},{payload}");
+    if normalized.len() > MAX_COVER_IMAGE_LEN {
+        return Err(ValidationError::InvalidCoverImage);
+    }
+    Ok(normalized)
+}
+
+fn has_valid_image_magic(normalized_prefix: &str, bytes: &[u8]) -> bool {
+    match normalized_prefix {
+        "data:image/jpeg;base64" => bytes.len() >= 3 && bytes[0..3] == [0xFF, 0xD8, 0xFF],
+        "data:image/png;base64" => {
+            bytes.len() >= 8 && bytes[0..8] == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        }
+        "data:image/webp;base64" => {
+            bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP"
+        }
+        _ => false,
+    }
 }
 
 impl RecipePatch {
+    pub fn touches_extracted_fields(&self) -> bool {
+        self.title.is_some()
+            || self.summary.is_some()
+            || self.servings.is_some()
+            || self.cook_time_minutes.is_some()
+            || self.tags.is_some()
+            || self.ingredients.is_some()
+            || self.steps.is_some()
+    }
+
     pub fn validate(&self) -> Result<(), ValidationError> {
         if let Some(title) = &self.title {
             if title.trim().is_empty() {
@@ -221,12 +318,43 @@ impl RecipePatch {
                 }
             }
         }
+        if let Some(Some(cover_image)) = &self.cover_image {
+            validate_cover_image(cover_image)?;
+        }
         Ok(())
     }
 
     /// Applies validated patch fields onto an existing recipe and refreshes `updated_at`.
     pub fn apply_to(&self, recipe: &mut Recipe, now: DateTime<Utc>) -> Result<(), ValidationError> {
-        self.validate()?;
+        let validated_cover = match &self.cover_image {
+            Some(Some(raw)) => Some(Some(validate_cover_image(raw)?)),
+            Some(None) => Some(None),
+            None => None,
+        };
+        if let Some(title) = &self.title {
+            if title.trim().is_empty() {
+                return Err(ValidationError::EmptyTitle);
+            }
+        }
+        if let Some(servings) = self.servings {
+            if !servings.is_finite() || servings <= 0.0 {
+                return Err(ValidationError::InvalidServings);
+            }
+        }
+        if let Some(Some(cook_time)) = self.cook_time_minutes {
+            if cook_time > i32::MAX as u32 {
+                return Err(ValidationError::InvalidCookTime);
+            }
+        }
+        if let Some(ingredients) = &self.ingredients {
+            for ing in ingredients {
+                if let Some(amount) = ing.amount {
+                    if !amount.is_finite() || amount < 0.0 {
+                        return Err(ValidationError::InvalidIngredientAmount);
+                    }
+                }
+            }
+        }
 
         if let Some(title) = &self.title {
             recipe.title = title.trim().to_string();
@@ -287,6 +415,9 @@ impl RecipePatch {
         }
         if let Some(memo) = &self.memo {
             recipe.memo = memo.clone();
+        }
+        if let Some(cover_image) = validated_cover {
+            recipe.cover_image = cover_image;
         }
 
         recipe.updated_at = now;

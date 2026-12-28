@@ -1,3 +1,4 @@
+import { getSafeCoverImage } from './imageCompress';
 import type { IngestRecipeRequest, Recipe } from './types';
 
 export const DEMO_RECIPES: Recipe[] = [
@@ -43,6 +44,7 @@ export const DEMO_RECIPES: Recipe[] = [
     ],
     source_url: 'https://www.instagram.com/reel/demo-teriyaki-chicken/',
     source_author: '@chef_magician',
+    cover_image: null,
     is_generated_recipe: false,
     is_favorite: true,
     memo: '黒こしょうと白ごまを少し振るとおつまみにも最高。',
@@ -87,6 +89,7 @@ export const DEMO_RECIPES: Recipe[] = [
     ],
     source_url: 'https://www.instagram.com/reel/demo-onepan-peperoncino/',
     source_author: '@pasta_lab_jp',
+    cover_image: null,
     is_generated_recipe: true,
     is_favorite: false,
     memo: '',
@@ -133,6 +136,7 @@ export const DEMO_RECIPES: Recipe[] = [
     ],
     source_url: 'https://www.instagram.com/p/demo-oyakodon/',
     source_author: '@gohan_everyday',
+    cover_image: null,
     is_generated_recipe: false,
     is_favorite: true,
     memo: '玉ねぎを少し厚めに切ると食感が残って美味しい。',
@@ -175,6 +179,7 @@ export const DEMO_RECIPES: Recipe[] = [
     ],
     source_url: 'https://www.instagram.com/reel/demo-nagaimo-norishio/',
     source_author: '@otsumami_club',
+    cover_image: null,
     is_generated_recipe: false,
     is_favorite: false,
     memo: '',
@@ -212,6 +217,7 @@ export const DEMO_RECIPES: Recipe[] = [
     ],
     source_url: 'https://www.instagram.com/reel/demo-musui-tomato-curry/',
     source_author: '@spice_kitchen_daily',
+    cover_image: null,
     is_generated_recipe: true,
     is_favorite: false,
     memo: '',
@@ -267,6 +273,7 @@ export function createDemoRecipeFromIngest(payload: IngestRecipeRequest): Recipe
     ],
     source_url: payload.source_url?.trim() || null,
     source_author: author,
+    cover_image: getSafeCoverImage(payload.cover_image),
     is_generated_recipe: true,
     is_favorite: false,
     memo: '',

@@ -159,4 +159,14 @@ describe('createStorage', () => {
       completedSteps: [2],
     });
   });
+
+  it('normalizes legacy cached recipes missing cover_image to null', async () => {
+    const storage = createStorage({ forceMemory: true });
+    const legacy = { ...DEMO_RECIPES[0], id: 'legacy-1' } as Record<string, unknown>;
+    delete legacy.cover_image;
+
+    await storage.upsertRecipe(legacy as unknown as (typeof DEMO_RECIPES)[number]);
+    const loaded = await storage.getRecipe('legacy-1');
+    expect(loaded?.cover_image).toBeNull();
+  });
 });
