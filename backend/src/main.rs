@@ -18,8 +18,8 @@ use magician_backend::repository::{
     InMemoryRecipeRepository, PgRecipeRepository, RecipeRepository,
 };
 use magician_backend::thumbnail::{
-    FfmpegThumbnailExtractor, HttpOgImageFetcher, NoopOgImageFetcher, NoopThumbnailExtractor,
-    OgImageFetcher, ThumbnailExtractor,
+    EmbedVideoResolver, FfmpegThumbnailExtractor, HttpEmbedVideoResolver, HttpOgImageFetcher,
+    NoopOgImageFetcher, NoopThumbnailExtractor, OgImageFetcher, ThumbnailExtractor,
 };
 
 #[tokio::main]
@@ -63,6 +63,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ));
 
     let media_fetcher = Arc::new(HttpMediaFetcher::new(config.media_max_bytes)?);
+    let embed_video_resolver: Arc<dyn EmbedVideoResolver> = Arc::new(HttpEmbedVideoResolver::new());
 
     let (thumbnail_extractor, og_image_fetcher): (
         Arc<dyn ThumbnailExtractor>,
@@ -98,6 +99,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             messenger,
             config.app_base_url.clone(),
         )
+        .with_embed_video_resolver(embed_video_resolver)
         .with_og_image_fetcher(og_image_fetcher),
     );
 

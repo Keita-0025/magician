@@ -13,10 +13,13 @@ use crate::gemini::{
     AiError, MediaEnrichmentRequest, MediaFetcher, RecipeAiClient, TemporaryMedia,
     TextExtractionRequest,
 };
-use crate::instagram::{is_instagram_https_permalink, InstagramMessenger};
+use crate::instagram::{
+    build_instagram_embed_url, is_instagram_https_permalink, InstagramMessenger,
+};
 use crate::repository::RecipeRepository;
 use crate::thumbnail::{
-    encode_safe_image_data_url, NoopOgImageFetcher, OgImageFetcher, ThumbnailExtractor,
+    encode_safe_image_data_url, parse_allowed_embed_video_url, EmbedVideoResolver,
+    NoopEmbedVideoResolver, NoopOgImageFetcher, OgImageFetcher, ThumbnailExtractor,
 };
 
 #[derive(Debug, Error)]
@@ -50,15 +53,18 @@ struct Stage2Output {
 
 /// Two-stage Gemini extraction pipeline:
 /// Stage 1 extracts a fast draft from text/caption (`processing` -> `enriching` or `ready`).
+/// When no direct media is attached and `source_url` is an Instagram permalink, resolves the
+/// public embed page's MP4 `video_url` best-effort before running Stage 2.
 /// Stage 2 fetches temporary media in memory only, enriches via multimodal Gemini, extracts a
 /// best-effort single-frame JPEG cover thumbnail, and drops raw media bytes immediately.
-/// When no Stage 2 thumbnail is obtained and `source_url` is an Instagram permalink, falls back
-/// best-effort to fetching the post's `og:image` cover photo.
+/// Whenever embed resolution or Stage 2 thumbnail extraction cannot yield a cover photo, falls
+/// back best-effort to fetching the post's `og:image` cover photo while preserving Stage 1 drafts.
 pub struct RecipePipeline {
     repo: Arc<dyn RecipeRepository>,
     ai: Arc<dyn RecipeAiClient>,
     media_fetcher: Arc<dyn MediaFetcher>,
     thumbnail_extractor: Arc<dyn ThumbnailExtractor>,
+    embed_video_resolver: Arc<dyn EmbedVideoResolver>,
     og_image_fetcher: Arc<dyn OgImageFetcher>,
     messenger: Arc<dyn InstagramMessenger>,
     app_base_url: String,
@@ -78,10 +84,19 @@ impl RecipePipeline {
             ai,
             media_fetcher,
             thumbnail_extractor,
+            embed_video_resolver: Arc::new(NoopEmbedVideoResolver),
             og_image_fetcher: Arc::new(NoopOgImageFetcher),
             messenger,
             app_base_url: app_base_url.trim_end_matches('/').to_string(),
         }
+    }
+
+    pub fn with_embed_video_resolver(
+        mut self,
+        embed_video_resolver: Arc<dyn EmbedVideoResolver>,
+    ) -> Self {
+        self.embed_video_resolver = embed_video_resolver;
+        self
     }
 
     pub fn with_og_image_fetcher(mut self, og_image_fetcher: Arc<dyn OgImageFetcher>) -> Self {
@@ -97,9 +112,16 @@ impl RecipePipeline {
         let inline_media = job.inline_media.take();
 
         let has_text = caption.is_some() || source_url.is_some();
-        let has_media = inline_media.is_some() || media_url.is_some();
+        let has_direct_media = inline_media.is_some() || media_url.is_some();
+        let can_resolve_embed_video = !has_direct_media
+            && self.embed_video_resolver.is_enabled()
+            && source_url
+                .as_deref()
+                .and_then(build_instagram_embed_url)
+                .is_some();
+        let may_run_stage2 = has_direct_media || can_resolve_embed_video;
 
-        if !has_text && !has_media {
+        if !has_text && !has_direct_media {
             self.fail_recipe(
                 &job.owner_id,
                 job.recipe_id,
@@ -110,7 +132,7 @@ impl RecipePipeline {
         }
 
         let mut stage1_draft: Option<ExtractedRecipe> = None;
-        let mut stage1_err: Option<String> = None;
+        let mut stage1_err: Option<(String, &'static str)> = None;
 
         // Stage 1: fast text-only extraction.
         if has_text {
@@ -122,12 +144,12 @@ impl RecipePipeline {
 
             match self.ai.extract_from_text(&text_req).await {
                 Ok(extracted) => {
-                    let next_status = if has_media {
+                    let next_status = if may_run_stage2 {
                         RecipeStatus::Enriching
                     } else {
                         RecipeStatus::Ready
                     };
-                    let stage1_cover = if has_media {
+                    let stage1_cover = if may_run_stage2 {
                         None
                     } else {
                         self.resolve_og_cover_image(job.recipe_id, source_url.as_deref())
@@ -172,10 +194,10 @@ impl RecipePipeline {
                     warn!(
                         recipe_id = %job.recipe_id,
                         error = %err,
-                        has_media,
+                        may_run_stage2,
                         "Stage 1 text extraction failed"
                     );
-                    if !has_media {
+                    if !may_run_stage2 {
                         self.fail_recipe(
                             &job.owner_id,
                             job.recipe_id,
@@ -184,15 +206,30 @@ impl RecipePipeline {
                         .await;
                         return;
                     }
-                    stage1_err = Some(err.to_string());
+                    stage1_err = Some((err.to_string(), err.user_facing_message()));
                 }
             }
         }
 
         let mut final_title = stage1_draft.as_ref().map(|d| d.title.clone());
 
+        // Best-effort Instagram embed video resolution when only a permalink was supplied.
+        let mut effective_media_url = media_url;
+        let mut resolved_from_embed = false;
+        if inline_media.is_none() && effective_media_url.is_none() && can_resolve_embed_video {
+            if let Some(video_url) = self
+                .resolve_embed_video_url(job.recipe_id, source_url.as_deref())
+                .await
+            {
+                effective_media_url = Some(video_url);
+                resolved_from_embed = true;
+            }
+        }
+
+        let has_stage2_media = inline_media.is_some() || effective_media_url.is_some();
+
         // Stage 2: ephemeral multimodal enrichment (media bytes exist strictly inside this block).
-        if has_media {
+        if has_stage2_media {
             if stage1_draft.is_none() {
                 match self
                     .repo
@@ -221,7 +258,8 @@ impl RecipePipeline {
             let stage2_result = self
                 .run_stage2_ephemeral(
                     inline_media,
-                    media_url.as_deref(),
+                    effective_media_url.as_deref(),
+                    resolved_from_embed,
                     caption,
                     source_url.clone(),
                     source_author,
@@ -281,6 +319,7 @@ impl RecipePipeline {
                     }
                     info!(
                         recipe_id = %job.recipe_id,
+                        resolved_from_embed,
                         "Stage 2 multimodal enrichment completed"
                     );
                     final_title = Some(title);
@@ -290,49 +329,25 @@ impl RecipePipeline {
                         warn!(
                             recipe_id = %job.recipe_id,
                             error = %err,
+                            resolved_from_embed,
                             "Stage 2 enrichment failed; preserving Stage 1 draft as ready"
                         );
-                        let og_cover = self
-                            .resolve_og_cover_image(job.recipe_id, source_url.as_deref())
-                            .await;
-                        let persist_result = if og_cover.is_some() {
-                            self.repo
-                                .update_extraction(
-                                    &job.owner_id,
-                                    job.recipe_id,
-                                    draft.clone(),
-                                    og_cover,
-                                    RecipeStatus::Ready,
-                                )
-                                .await
-                        } else {
-                            self.repo
-                                .mark_status(&job.owner_id, job.recipe_id, RecipeStatus::Ready)
-                                .await
-                        };
-                        match persist_result {
-                            Ok(Some(_)) => {}
-                            Ok(None) => {
-                                info!(
-                                    recipe_id = %job.recipe_id,
-                                    "recipe deleted before Stage 1 fallback ready transition; skipping DM reply"
-                                );
-                                return;
-                            }
-                            Err(repo_err) => {
-                                error!(
-                                    recipe_id = %job.recipe_id,
-                                    error = %repo_err,
-                                    "failed to mark Stage 1 fallback recipe ready"
-                                );
-                                return;
-                            }
+                        if !self
+                            .finalize_stage1_fallback_ready(
+                                &job.owner_id,
+                                job.recipe_id,
+                                &draft,
+                                source_url.as_deref(),
+                            )
+                            .await
+                        {
+                            return;
                         }
                         final_title = Some(draft.title);
                     } else {
                         error!(
                             recipe_id = %job.recipe_id,
-                            stage1_error = stage1_err.as_deref().unwrap_or(""),
+                            stage1_error = stage1_err.as_ref().map(|(raw, _)| raw.as_str()).unwrap_or(""),
                             stage2_error = %err,
                             "recipe extraction pipeline failed"
                         );
@@ -345,6 +360,36 @@ impl RecipePipeline {
                         return;
                     }
                 }
+            }
+        } else if can_resolve_embed_video {
+            if let Some(draft) = stage1_draft {
+                if !self
+                    .finalize_stage1_fallback_ready(
+                        &job.owner_id,
+                        job.recipe_id,
+                        &draft,
+                        source_url.as_deref(),
+                    )
+                    .await
+                {
+                    return;
+                }
+                final_title = Some(draft.title);
+            } else {
+                let (raw_err, user_msg) = stage1_err.unwrap_or_else(|| {
+                    (
+                        "Stage 1 failed and embed video unavailable".to_string(),
+                        "AIによるレシピ解析に失敗しました。しばらく時間をおいて再度お試しください。",
+                    )
+                });
+                error!(
+                    recipe_id = %job.recipe_id,
+                    stage1_error = %raw_err,
+                    "recipe extraction pipeline failed after embed video fallback miss"
+                );
+                self.fail_recipe(&job.owner_id, job.recipe_id, user_msg.to_string())
+                    .await;
+                return;
             }
         }
 
@@ -368,13 +413,89 @@ impl RecipePipeline {
         }
     }
 
+    async fn finalize_stage1_fallback_ready(
+        &self,
+        owner_id: &str,
+        recipe_id: Uuid,
+        draft: &ExtractedRecipe,
+        source_url: Option<&str>,
+    ) -> bool {
+        let og_cover = self.resolve_og_cover_image(recipe_id, source_url).await;
+        let persist_result = if og_cover.is_some() {
+            self.repo
+                .update_extraction(
+                    owner_id,
+                    recipe_id,
+                    draft.clone(),
+                    og_cover,
+                    RecipeStatus::Ready,
+                )
+                .await
+        } else {
+            self.repo
+                .mark_status(owner_id, recipe_id, RecipeStatus::Ready)
+                .await
+        };
+        match persist_result {
+            Ok(Some(_)) => true,
+            Ok(None) => {
+                info!(
+                    recipe_id = %recipe_id,
+                    "recipe deleted before Stage 1 fallback ready transition; skipping DM reply"
+                );
+                false
+            }
+            Err(repo_err) => {
+                error!(
+                    recipe_id = %recipe_id,
+                    error = %repo_err,
+                    "failed to mark Stage 1 fallback recipe ready"
+                );
+                false
+            }
+        }
+    }
+
+    async fn resolve_embed_video_url(
+        &self,
+        recipe_id: Uuid,
+        source_url: Option<&str>,
+    ) -> Option<String> {
+        let url = source_url?;
+        build_instagram_embed_url(url)?;
+
+        match self.embed_video_resolver.resolve_video_url(url).await {
+            Ok(Some(raw_video_url)) => match parse_allowed_embed_video_url(&raw_video_url) {
+                Some(valid) => Some(valid),
+                None => {
+                    warn!(
+                        recipe_id = %recipe_id,
+                        "discarding disallowed Instagram embed video_url from resolver"
+                    );
+                    None
+                }
+            },
+            Ok(None) => None,
+            Err(err) => {
+                warn!(
+                    recipe_id = %recipe_id,
+                    error = %err,
+                    "best-effort Instagram embed video resolution failed"
+                );
+                None
+            }
+        }
+    }
+
     /// Runs Stage 2 inside an isolated scope so temporary media bytes are immediately dropped
     /// as soon as Gemini enrichment and best-effort thumbnail extraction complete, and raw media
     /// is never persisted on disk or in DB.
+    #[allow(clippy::too_many_arguments)]
     async fn run_stage2_ephemeral(
         &self,
         inline_media: Option<TemporaryMedia>,
         media_url: Option<&str>,
+        expect_video: bool,
         caption: Option<String>,
         source_url: Option<String>,
         source_author: Option<String>,
@@ -386,7 +507,12 @@ impl RecipePipeline {
                 let url = media_url.ok_or_else(|| {
                     AiError::MediaFetch("missing media source for Stage 2".to_string())
                 })?;
-                self.media_fetcher.fetch_temporary(url).await?
+                if expect_video {
+                    let fetched = self.media_fetcher.fetch_embed_video(url).await?;
+                    normalize_embed_video_media(fetched)?
+                } else {
+                    self.media_fetcher.fetch_temporary(url).await?
+                }
             }
         };
 
@@ -561,6 +687,42 @@ impl JobDispatcher for InProcessDispatcher {
         });
 
         Ok(())
+    }
+}
+
+fn normalize_embed_video_media(mut media: TemporaryMedia) -> Result<TemporaryMedia, AiError> {
+    let base_mime = media
+        .mime_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    match base_mime.as_str() {
+        "video/mp4" | "video/quicktime" | "video/webm" | "video/x-m4v" | "video/3gpp"
+        | "video/mpeg" | "video/ogg" => {
+            media.mime_type = base_mime;
+            Ok(media)
+        }
+        "application/octet-stream" | "" => {
+            if media.bytes.len() >= 12 && &media.bytes[4..8] == b"ftyp" {
+                media.mime_type = "video/mp4".to_string();
+                Ok(media)
+            } else if media.bytes.len() >= 4 && media.bytes[0..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+                media.mime_type = "video/webm".to_string();
+                Ok(media)
+            } else {
+                Err(AiError::MediaFetch(format!(
+                    "resolved embed video URL returned unrecognized octet-stream payload (mime={})",
+                    media.mime_type
+                )))
+            }
+        }
+        _ => Err(AiError::MediaFetch(format!(
+            "resolved embed video URL returned non-video MIME type: {}",
+            media.mime_type
+        ))),
     }
 }
 

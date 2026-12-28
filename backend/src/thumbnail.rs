@@ -22,7 +22,8 @@ use crate::gemini::{
     AiError, TemporaryMedia,
 };
 use crate::instagram::{
-    is_allowed_instagram_html_url, is_instagram_https_permalink, is_meta_media_cdn_host,
+    build_instagram_embed_url, is_allowed_instagram_html_url, is_instagram_https_permalink,
+    is_meta_media_cdn_host,
 };
 
 const DEFAULT_FFMPEG_BIN: &str = "ffmpeg";
@@ -34,6 +35,11 @@ const OG_IMAGE_MAX_BYTES: usize = 5 * 1024 * 1024;
 const OG_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const OG_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const OG_USER_AGENT: &str = "facebookexternalhit/1.1";
+pub const EMBED_HTML_MAX_BYTES: usize = 2 * 1024 * 1024;
+const EMBED_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+const EMBED_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const EMBED_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const MAX_EMBED_VIDEO_URL_RAW_LEN: usize = 8 * 1024;
 #[derive(Debug, Clone, Copy)]
 struct FrameProfile {
     max_width: u32,
@@ -1223,4 +1229,330 @@ pub fn encode_safe_image_data_url(bytes: &[u8]) -> Option<String> {
 
     let candidate = format!("{prefix},{}", BASE64_STANDARD.encode(bytes));
     validate_cover_image(&candidate).ok()
+}
+
+/// Resolves a direct MP4 video URL from a public Instagram embed page with SSRF protection.
+/// Implementations are best-effort; callers must treat `Ok(None)` and errors as non-fatal.
+#[async_trait]
+pub trait EmbedVideoResolver: Send + Sync {
+    fn is_enabled(&self) -> bool {
+        true
+    }
+
+    async fn resolve_video_url(&self, source_url: &str) -> Result<Option<String>, AiError>;
+}
+
+/// No-op embed video resolver used in unit tests without network fetches or when disabled.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopEmbedVideoResolver;
+
+#[async_trait]
+impl EmbedVideoResolver for NoopEmbedVideoResolver {
+    fn is_enabled(&self) -> bool {
+        false
+    }
+
+    async fn resolve_video_url(&self, _source_url: &str) -> Result<Option<String>, AiError> {
+        Ok(None)
+    }
+}
+
+/// SSRF-hardened Instagram embed video URL resolver.
+/// Fetches `https://www.instagram.com/<kind>/<shortcode>/embed/captioned/` via DNS-pinned HTTPS
+/// with strict host/redirect/size/timeout guards and extracts a validated Meta CDN `video_url`.
+#[derive(Debug, Clone)]
+pub struct HttpEmbedVideoResolver {
+    max_html_bytes: usize,
+    timeout: Duration,
+}
+
+impl Default for HttpEmbedVideoResolver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HttpEmbedVideoResolver {
+    pub fn new() -> Self {
+        Self {
+            max_html_bytes: EMBED_HTML_MAX_BYTES,
+            timeout: EMBED_FETCH_TIMEOUT,
+        }
+    }
+}
+
+const LOGIN_REDIRECT_MARKER: &str = "redirected to Instagram login page";
+
+#[async_trait]
+impl EmbedVideoResolver for HttpEmbedVideoResolver {
+    async fn resolve_video_url(&self, source_url: &str) -> Result<Option<String>, AiError> {
+        let Some(embed_url) = build_instagram_embed_url(source_url) else {
+            return Ok(None);
+        };
+
+        let html_payload = match fetch_https_pinned(
+            &embed_url,
+            self.max_html_bytes,
+            self.timeout,
+            EMBED_CONNECT_TIMEOUT,
+            Some(EMBED_USER_AGENT),
+            |hop_url| {
+                if !is_allowed_instagram_html_url(hop_url) {
+                    return Err(AiError::SsrfBlocked(format!(
+                        "disallowed Instagram embed redirect target: {}",
+                        hop_url.host_str().unwrap_or("<missing>")
+                    )));
+                }
+                let hop_path = hop_url.path().to_ascii_lowercase();
+                if hop_path == "/accounts/login" || hop_path.starts_with("/accounts/login/") {
+                    return Err(AiError::MediaFetch(LOGIN_REDIRECT_MARKER.to_string()));
+                }
+                Ok(())
+            },
+        )
+        .await
+        {
+            Ok(payload) => payload,
+            Err(AiError::MediaFetch(msg)) if msg == LOGIN_REDIRECT_MARKER => {
+                debug!("Instagram embed redirected to login page; aborting fetch early");
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+
+        let final_path = html_payload.final_url.path().to_ascii_lowercase();
+        if final_path == "/accounts/login" || final_path.starts_with("/accounts/login/") {
+            debug!("Instagram embed redirected to login page; skipping video_url extraction");
+            return Ok(None);
+        }
+
+        if let Some(ref ct) = html_payload.content_type {
+            let lower_ct = ct.to_ascii_lowercase();
+            if lower_ct != "text/html" && lower_ct != "application/xhtml+xml" {
+                debug!(
+                    content_type = %ct,
+                    "ignoring non-HTML response while fetching Instagram embed page"
+                );
+                return Ok(None);
+            }
+        }
+
+        let html = String::from_utf8_lossy(&html_payload.bytes);
+        Ok(extract_embed_video_url(&html))
+    }
+}
+
+/// Validates that an extracted Instagram embed `video_url` is a safe `https://` port-443 URL
+/// without credentials hosted on a Meta/Instagram media CDN domain.
+pub fn is_allowed_embed_video_url(raw_url: &str) -> bool {
+    parse_allowed_embed_video_url(raw_url).is_some()
+}
+
+pub(crate) fn parse_allowed_embed_video_url(raw_url: &str) -> Option<String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+
+    let parsed = Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port_or_known_default() != Some(443)
+    {
+        return None;
+    }
+
+    match parsed.host()? {
+        Host::Domain(domain) => {
+            if is_blocked_hostname(domain) || !is_meta_media_cdn_host(domain) {
+                return None;
+            }
+            Some(parsed.to_string())
+        }
+        Host::Ipv4(_) | Host::Ipv6(_) => None,
+    }
+}
+
+/// Extracts and validates the first safe Meta CDN `video_url` from Instagram embed HTML.
+/// Supports both JS-escaped JSON (`\"video_url\":\"...\"`) and standard JSON (`"video_url":"..."`)
+/// in a single UTF-8-safe, linear-time, panic-free scan.
+pub fn extract_embed_video_url(html: &str) -> Option<String> {
+    let bytes = html.as_bytes();
+    let mut cursor = 0;
+
+    while let Some(rel) = find_ascii_subslice(&bytes[cursor..], b"video_url") {
+        let key_pos = cursor + rel;
+        let after_key = key_pos + b"video_url".len();
+
+        let (raw_candidate, escaped, next_cursor) = if key_pos >= 2
+            && &bytes[key_pos - 2..key_pos] == b"\\\""
+            && bytes[after_key..].starts_with(b"\\\"")
+        {
+            let (cand, next) = extract_embed_video_value(html, after_key + 2, true);
+            (cand, true, next)
+        } else if key_pos >= 1
+            && bytes[key_pos - 1] == b'"'
+            && !(key_pos >= 2 && bytes[key_pos - 2] == b'\\')
+            && bytes.get(after_key) == Some(&b'"')
+        {
+            let (cand, next) = extract_embed_video_value(html, after_key + 1, false);
+            (cand, false, next)
+        } else {
+            (None, false, after_key)
+        };
+
+        if let Some(raw_val) = raw_candidate {
+            if let Some(unescaped) = unescape_embed_video_url(raw_val, escaped) {
+                if let Some(valid_url) = parse_allowed_embed_video_url(&unescaped) {
+                    return Some(valid_url);
+                }
+            }
+        }
+
+        cursor = next_cursor.max(after_key);
+    }
+
+    None
+}
+
+fn extract_embed_video_value(html: &str, mut pos: usize, escaped: bool) -> (Option<&str>, usize) {
+    let bytes = html.as_bytes();
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    if bytes.get(pos) != Some(&b':') {
+        return (None, pos);
+    }
+    pos += 1;
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+
+    if escaped {
+        if !bytes[pos..].starts_with(b"\\\"") {
+            return (None, pos);
+        }
+        pos += 2;
+        let start = pos;
+        let max_end = bytes
+            .len()
+            .min(start.saturating_add(MAX_EMBED_VIDEO_URL_RAW_LEN));
+
+        while pos < max_end {
+            match bytes[pos] {
+                b'"' => return (None, pos + 1),
+                b'\\' => {
+                    if pos + 1 >= bytes.len() {
+                        return (None, bytes.len());
+                    }
+                    if bytes[pos + 1] == b'"' {
+                        return (Some(&html[start..pos]), pos + 2);
+                    }
+                    let next_len = html[pos + 1..].chars().next().map_or(0, char::len_utf8);
+                    pos += 1 + next_len;
+                }
+                _ => {
+                    let ch_len = html[pos..].chars().next().map_or(1, char::len_utf8);
+                    pos += ch_len;
+                }
+            }
+        }
+        (None, pos)
+    } else {
+        if bytes.get(pos) != Some(&b'"') {
+            return (None, pos);
+        }
+        pos += 1;
+        let start = pos;
+        let max_end = bytes
+            .len()
+            .min(start.saturating_add(MAX_EMBED_VIDEO_URL_RAW_LEN));
+
+        while pos < max_end {
+            match bytes[pos] {
+                b'"' => return (Some(&html[start..pos]), pos + 1),
+                b'\\' => {
+                    if pos + 1 >= bytes.len() {
+                        return (None, bytes.len());
+                    }
+                    let next_len = html[pos + 1..].chars().next().map_or(0, char::len_utf8);
+                    pos += 1 + next_len;
+                }
+                _ => {
+                    let ch_len = html[pos..].chars().next().map_or(1, char::len_utf8);
+                    pos += ch_len;
+                }
+            }
+        }
+        (None, pos)
+    }
+}
+
+fn unescape_embed_video_url(raw: &str, escaped_json: bool) -> Option<String> {
+    let pass1 = unescape_json_string(raw)?;
+    if escaped_json && pass1.contains('\\') {
+        unescape_json_string(&pass1)
+    } else {
+        Some(pass1)
+    }
+}
+
+fn unescape_json_string(raw: &str) -> Option<String> {
+    if !raw.contains('\\') {
+        return Some(raw.to_string());
+    }
+
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+
+        match chars.next()? {
+            '/' => out.push('/'),
+            '\\' => out.push('\\'),
+            '"' => out.push('"'),
+            '\'' => out.push('\''),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'b' => out.push('\u{0008}'),
+            'f' => out.push('\u{000C}'),
+            'u' => {
+                let code = parse_hex_u16(&mut chars)?;
+                if (0xD800..=0xDBFF).contains(&code) {
+                    if chars.next()? != '\\' || chars.next()? != 'u' {
+                        return None;
+                    }
+                    let low = parse_hex_u16(&mut chars)?;
+                    if !(0xDC00..=0xDFFF).contains(&low) {
+                        return None;
+                    }
+                    let combined =
+                        0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                    out.push(filter_safe_decoded_char(combined)?);
+                } else if (0xDC00..=0xDFFF).contains(&code) {
+                    return None;
+                } else {
+                    out.push(filter_safe_decoded_char(code as u32)?);
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    Some(out)
+}
+
+fn parse_hex_u16(chars: &mut std::str::Chars<'_>) -> Option<u16> {
+    let mut val: u16 = 0;
+    for _ in 0..4 {
+        let digit = chars.next()?.to_digit(16)?;
+        val = (val << 4) | (digit as u16);
+    }
+    Some(val)
 }

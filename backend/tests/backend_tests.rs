@@ -32,9 +32,9 @@ use magician_backend::gemini::{
     RecipeAiClient, TemporaryMedia, TextExtractionRequest,
 };
 use magician_backend::instagram::{
-    is_direct_media_url, is_instagram_https_permalink, is_instagram_permalink,
-    parse_webhook_payload, verify_signature, verify_webhook_token, InstagramMessenger, MediaKind,
-    ParsedInstagramEvent, SignatureError,
+    build_instagram_embed_url, is_direct_media_url, is_instagram_https_permalink,
+    is_instagram_permalink, parse_webhook_payload, verify_signature, verify_webhook_token,
+    InstagramMessenger, MediaKind, ParsedInstagramEvent, SignatureError,
 };
 use magician_backend::pipeline::{
     DispatchError, InProcessDispatcher, JobDispatcher, PipelineJob, RecipePipeline,
@@ -42,9 +42,11 @@ use magician_backend::pipeline::{
 use magician_backend::rate_limit::{extract_client_ip, SlidingWindowLimiter};
 use magician_backend::repository::{InMemoryRecipeRepository, RecipeRepository, RepoError};
 use magician_backend::thumbnail::{
-    build_seek_candidates, decode_html_entities, encode_safe_image_data_url, extract_og_image_url,
-    is_allowed_og_image_url, FfmpegThumbnailExtractor, HttpOgImageFetcher, NoopOgImageFetcher,
-    NoopThumbnailExtractor, OgImageFetcher, ThumbnailExtractor,
+    build_seek_candidates, decode_html_entities, encode_safe_image_data_url,
+    extract_embed_video_url, extract_og_image_url, is_allowed_embed_video_url,
+    is_allowed_og_image_url, EmbedVideoResolver, FfmpegThumbnailExtractor, HttpEmbedVideoResolver,
+    HttpOgImageFetcher, NoopEmbedVideoResolver, NoopOgImageFetcher, NoopThumbnailExtractor,
+    OgImageFetcher, ThumbnailExtractor,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -5268,4 +5270,868 @@ async fn og_image_review_regressions_utf8_port443_stage2_priority_and_fallbacks(
         saved_invalid_ext.cover_image.as_deref(),
         Some(expected_raw_og.as_str())
     );
+}
+
+// ---------------------------------------------------------------------------
+// 9. Instagram embed MP4 video resolution & Stage 2 pipeline integration tests
+// ---------------------------------------------------------------------------
+
+struct MockEmbedVideoResolver {
+    result: Mutex<Result<Option<String>, String>>,
+    seen_urls: Mutex<Vec<String>>,
+}
+
+impl MockEmbedVideoResolver {
+    fn ok(url: &str) -> Self {
+        Self {
+            result: Mutex::new(Ok(Some(url.to_string()))),
+            seen_urls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn none() -> Self {
+        Self {
+            result: Mutex::new(Ok(None)),
+            seen_urls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn err(msg: &str) -> Self {
+        Self {
+            result: Mutex::new(Err(msg.to_string())),
+            seen_urls: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl EmbedVideoResolver for MockEmbedVideoResolver {
+    async fn resolve_video_url(&self, source_url: &str) -> Result<Option<String>, AiError> {
+        self.seen_urls.lock().unwrap().push(source_url.to_string());
+        match self.result.lock().unwrap().clone() {
+            Ok(url) => Ok(url),
+            Err(msg) => Err(AiError::MediaFetch(msg)),
+        }
+    }
+}
+
+#[test]
+fn build_instagram_embed_url_normalization_and_rejection() {
+    // Valid permalinks across /reel/, /reels/, /p/, /tv/ with query/fragment and host variants.
+    assert_eq!(
+        build_instagram_embed_url("https://www.instagram.com/reel/AbC_123-xyz/").as_deref(),
+        Some("https://www.instagram.com/reel/AbC_123-xyz/embed/captioned/")
+    );
+    assert_eq!(
+        build_instagram_embed_url("https://instagram.com/reels/REEL99?igsh=foo&utm_source=ig_web")
+            .as_deref(),
+        Some("https://www.instagram.com/reel/REEL99/embed/captioned/")
+    );
+    assert_eq!(
+        build_instagram_embed_url("https://m.instagram.com/p/POST_42/?img_index=1#top").as_deref(),
+        Some("https://www.instagram.com/p/POST_42/embed/captioned/")
+    );
+    assert_eq!(
+        build_instagram_embed_url("https://instagr.am/tv/TV_88-aa").as_deref(),
+        Some("https://www.instagram.com/tv/TV_88-aa/embed/captioned/")
+    );
+    assert_eq!(
+        build_instagram_embed_url("HTTPS://WWW.INSTAGRAM.COM/REEL/UpperCase_1/").as_deref(),
+        Some("https://www.instagram.com/reel/UpperCase_1/embed/captioned/")
+    );
+
+    // Rejected: non-Instagram host, HTTP, login, extra path segments, traversal, bad shortcode, creds, non-443 port.
+    for rejected in [
+        "http://www.instagram.com/reel/ABC123/",
+        "https://example.com/reel/ABC123/",
+        "https://www.instagram.com.evil.com/reel/ABC123/",
+        "https://www.instagram.com/accounts/login/",
+        "https://www.instagram.com/",
+        "https://www.instagram.com/reel/",
+        "https://www.instagram.com/reel/ABC123/extra/",
+        "https://www.instagram.com/reel/ABC123//",
+        "https://www.instagram.com/stories/user/12345/",
+        "https://www.instagram.com/reel/../accounts/login/",
+        "https://www.instagram.com/accounts/../reel/ABC123/",
+        "https://www.instagram.com/reel/%2e%2e/ABC123/",
+        "https://www.instagram.com/reel/ABC%2fDEF/",
+        "https://www.instagram.com/reel/bad.code/",
+        "https://www.instagram.com/reel/bad$code/",
+        "https://user:pass@www.instagram.com/reel/ABC123/",
+        "https://www.instagram.com:8443/reel/ABC123/",
+        "https://www.instagram.com/reel/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/",
+    ] {
+        assert_eq!(
+            build_instagram_embed_url(rejected),
+            None,
+            "expected None for {rejected}"
+        );
+    }
+}
+
+#[test]
+fn extract_embed_video_url_escaped_standard_validation_and_utf8_safety() {
+    // 1. Real Instagram embed JS-escaped JSON (\"video_url\":\"https:\\\/\\\/...\\u0026...\").
+    let escaped_real = r#"<script>s.handle("{\"gql_data\":{\"shortcode_media\":{\"video_url\":\"https:\\\/\\\/instagram.fnrt1-1.fna.fbcdn.net\\\/v\\\/t50.2886-16\\\/12345_n.mp4?efg=abc\\u0026_nc_ht=instagram.fnrt1-1.fna.fbcdn.net\\u0026oh=xyz\\u003d1\"}}}");</script>"#;
+    assert_eq!(
+        extract_embed_video_url(escaped_real).as_deref(),
+        Some("https://instagram.fnrt1-1.fna.fbcdn.net/v/t50.2886-16/12345_n.mp4?efg=abc&_nc_ht=instagram.fnrt1-1.fna.fbcdn.net&oh=xyz=1")
+    );
+
+    // 2. JS-escaped JSON with double backslash + slash (\\/).
+    let escaped_double_slash = r#"{\"video_url\":\"https:\\/\\/scontent-nrt1-1.cdninstagram.com\\/v\\/reel.mp4?a=1\\u0026b=2\"}"#;
+    assert_eq!(
+        extract_embed_video_url(escaped_double_slash).as_deref(),
+        Some("https://scontent-nrt1-1.cdninstagram.com/v/reel.mp4?a=1&b=2")
+    );
+
+    // 3. Standard JSON with single-level escapes and whitespace around colon.
+    let standard_json = r#"{"shortcode_media": {"video_url" : "https:\/\/video.cdninstagram.com\/v\/clip.mp4?oh=Ab1\u0026oe=6789\u003d"}}"#;
+    assert_eq!(
+        extract_embed_video_url(standard_json).as_deref(),
+        Some("https://video.cdninstagram.com/v/clip.mp4?oh=Ab1&oe=6789=")
+    );
+
+    // 4. Skips null / empty / disallowed first video_url and picks a later valid Meta CDN URL.
+    let multiple = r#"{"items":[{"video_url":null},{"video_url":""},{"video_url":"https://evil.example.com/fake.mp4"},{"video_url":"https://lookaside.fbsbx.com/ig_messaging_cdn/reel.mp4?k=1"}]}"#;
+    assert_eq!(
+        extract_embed_video_url(multiple).as_deref(),
+        Some("https://lookaside.fbsbx.com/ig_messaging_cdn/reel.mp4?k=1")
+    );
+
+    // 5. Non-video post (image-only / video_url: null) returns None.
+    assert_eq!(
+        extract_embed_video_url(r#"{"shortcode_media":{"is_video":false,"video_url":null}}"#),
+        None
+    );
+    assert_eq!(
+        extract_embed_video_url(r#"<html><body>No video here</body></html>"#),
+        None
+    );
+
+    // 6. Rejects non-Meta CDN hosts, HTTP, non-443 ports, credentials, and IP literals.
+    for disallowed_url in [
+        "https://evil.example.com/video.mp4",
+        "https://fbcdn.net.evil.com/video.mp4",
+        "https://notcdninstagram.com/video.mp4",
+        "http://scontent.cdninstagram.com/v/insecure.mp4",
+        "https://scontent.cdninstagram.com:8443/v/port.mp4",
+        "https://user:pass@scontent.cdninstagram.com/v/cred.mp4",
+        "https://127.0.0.1/v/local.mp4",
+        "https://93.184.216.34/v/ip.mp4",
+        "https://localhost/v/local.mp4",
+    ] {
+        assert!(
+            !is_allowed_embed_video_url(disallowed_url),
+            "expected disallowed for {disallowed_url}"
+        );
+        let html = format!(r#"{{"video_url":"{disallowed_url}"}}"#);
+        assert_eq!(
+            extract_embed_video_url(&html),
+            None,
+            "expected None for embedded {disallowed_url}"
+        );
+    }
+
+    // 7. UTF-8 multibyte boundaries and adversarial backslash before multibyte chars never panic.
+    let utf8_tricky = "料理レシピ日本語テスト{\"video_url\":\"https://evil.example.com/\\あ\"}さらに日本語\\\"video_url\\\":\\\"https:\\\\\\/\\\\\\/scontent.cdninstagram.com\\\\\\/v\\\\\\/ok.mp4?tag=1\\\\u0026x=2\\\"";
+    assert_eq!(
+        extract_embed_video_url(utf8_tricky).as_deref(),
+        Some("https://scontent.cdninstagram.com/v/ok.mp4?tag=1&x=2")
+    );
+    let unterminated_utf8 = "{\"video_url\":\"日本語テスト\\あ";
+    assert_eq!(extract_embed_video_url(unterminated_utf8), None);
+}
+
+#[tokio::test]
+async fn http_embed_video_resolver_skips_disallowed_urls_without_network() {
+    let resolver = HttpEmbedVideoResolver::new();
+    for disallowed in [
+        "http://www.instagram.com/reel/HTTP_ONLY/",
+        "https://example.com/reel/EXTERNAL/",
+        "https://127.0.0.1/reel/LOOPBACK/",
+        "https://www.instagram.com/",
+        "https://www.instagram.com/accounts/login/",
+        "https://www.instagram.com/reel/bad..code/",
+    ] {
+        let res = resolver
+            .resolve_video_url(disallowed)
+            .await
+            .expect("disallowed URL should cleanly return Ok(None)");
+        assert!(res.is_none(), "expected None for {disallowed}");
+    }
+
+    assert!(!NoopEmbedVideoResolver.is_enabled());
+    assert_eq!(
+        NoopEmbedVideoResolver
+            .resolve_video_url("https://www.instagram.com/reel/ABC/")
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn pipeline_embed_video_resolution_stage2_and_og_image_fallback() {
+    let stage2_cover = format!(
+        "data:image/jpeg;base64,{}",
+        BASE64_STANDARD.encode(b"\xff\xd8\xff\xe0best-frame-cut-from-mp4")
+    );
+    let raw_og_jpeg = b"\xff\xd8\xff\xe0fallback-og-cover".to_vec();
+    let expected_og_cover = encode_safe_image_data_url(&raw_og_jpeg).unwrap();
+    let user_cover = format!(
+        "data:image/jpeg;base64,{}",
+        BASE64_STANDARD.encode(b"\xff\xd8\xff\xe0manual-user-cover")
+    );
+    let resolved_mp4_url =
+        "https://instagram.fnrt1-1.fna.fbcdn.net/v/t50.2886-16/reel_demo.mp4?oh=abc&oe=123";
+
+    // 1. media_url=None + Instagram permalink + EmbedVideoResolver succeeds ->
+    //    Stage 1 persists Enriching, Stage 2 enriches from MP4 + extracts best-frame thumbnail,
+    //    OgImageFetcher is NOT called, final status is Ready.
+    let mem_repo = Arc::new(InMemoryRecipeRepository::new());
+    let repo = Arc::new(StatusTrackingRepo::new(mem_repo));
+    let mut stage2_extracted = sample_extracted("動画解析済み・極上親子丼", false);
+    stage2_extracted.cover_timestamp_seconds = Some(18.5);
+    let ai = Arc::new(MockAiClient::new(
+        Some(Ok(sample_extracted("仮下書き・親子丼", false))),
+        Some(Ok(stage2_extracted)),
+    ));
+    let fetcher = Arc::new(MockMediaFetcher::ok(
+        vec![0, 0, 0, 24, b'f', b't', b'y', b'p'],
+        "video/mp4",
+    ));
+    let extractor = Arc::new(MockThumbnailExtractor::returning(Some(
+        stage2_cover.clone(),
+    )));
+    let embed_resolver = Arc::new(MockEmbedVideoResolver::ok(resolved_mp4_url));
+    let og_fetcher = Arc::new(MockOgImageFetcher::ok(raw_og_jpeg.clone(), "image/jpeg"));
+    let messenger = Arc::new(RecordingMessenger::default());
+
+    let pipeline = RecipePipeline::new(
+        repo.clone(),
+        ai.clone(),
+        fetcher.clone(),
+        extractor.clone(),
+        messenger.clone(),
+        "https://magician.example.com".to_string(),
+    )
+    .with_embed_video_resolver(embed_resolver.clone())
+    .with_og_image_fetcher(og_fetcher.clone());
+
+    let rec1 = repo
+        .create(Recipe::new_processing(
+            "default",
+            "解析中",
+            Some("https://www.instagram.com/reel/EMBED_OK_1/".to_string()),
+            None,
+        ))
+        .await
+        .unwrap();
+
+    pipeline
+        .execute(PipelineJob {
+            recipe_id: rec1.id,
+            owner_id: "default".to_string(),
+            caption: Some("とろとろ親子丼".to_string()),
+            source_url: Some("https://www.instagram.com/reel/EMBED_OK_1/".to_string()),
+            source_author: Some("@chef_demo".to_string()),
+            media_url: None,
+            inline_media: None,
+            reply_to_instagram_sender: Some("ig-embed-1".to_string()),
+        })
+        .await;
+
+    let saved1 = repo.get("default", rec1.id).await.unwrap().unwrap();
+    assert_eq!(saved1.status, RecipeStatus::Ready);
+    assert_eq!(saved1.title, "動画解析済み・極上親子丼");
+    assert_eq!(saved1.cover_image.as_deref(), Some(stage2_cover.as_str()));
+    assert_eq!(
+        repo.transitions(),
+        vec![
+            RecipeStatus::Processing,
+            RecipeStatus::Enriching,
+            RecipeStatus::Ready
+        ]
+    );
+    assert_eq!(
+        *embed_resolver.seen_urls.lock().unwrap(),
+        vec!["https://www.instagram.com/reel/EMBED_OK_1/".to_string()]
+    );
+    assert_eq!(
+        *fetcher.fetched_urls.lock().unwrap(),
+        vec![resolved_mp4_url.to_string()]
+    );
+    assert_eq!(*extractor.seen_hints.lock().unwrap(), vec![Some(18.5)]);
+    assert!(
+        og_fetcher.seen_urls.lock().unwrap().is_empty(),
+        "OgImageFetcher must NOT be called when Stage 2 best-frame thumbnail succeeded"
+    );
+    let serialized = serde_json::to_string(&saved1).unwrap();
+    assert!(!serialized.contains("fbcdn.net"));
+    let replies = messenger.replies.lock().unwrap().clone();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].1, "動画解析済み・極上親子丼");
+
+    // 2. EmbedVideoResolver returns None (e.g. image post or login redirect) ->
+    //    Stage 1 draft preserved, OgImageFetcher fallback runs, Ready reached.
+    let repo2 = Arc::new(InMemoryRecipeRepository::new());
+    let og_on_none = Arc::new(MockOgImageFetcher::ok(raw_og_jpeg.clone(), "image/jpeg"));
+    let messenger2 = Arc::new(RecordingMessenger::default());
+    let p_none = RecipePipeline::new(
+        repo2.clone(),
+        Arc::new(MockAiClient::new(
+            Some(Ok(sample_extracted("Stage1仮レシピ保全", false))),
+            None,
+        )),
+        Arc::new(MockMediaFetcher::err("must not be called")),
+        Arc::new(MockThumbnailExtractor::returning(None)),
+        messenger2.clone(),
+        "https://magician.example.com".to_string(),
+    )
+    .with_embed_video_resolver(Arc::new(MockEmbedVideoResolver::none()))
+    .with_og_image_fetcher(og_on_none.clone());
+
+    let rec2 = repo2
+        .create(Recipe::new_processing("default", "解析中", None, None))
+        .await
+        .unwrap();
+    p_none
+        .execute(PipelineJob {
+            recipe_id: rec2.id,
+            owner_id: "default".to_string(),
+            caption: Some("写真投稿レシピ".to_string()),
+            source_url: Some("https://www.instagram.com/p/PHOTO_ONLY_1/".to_string()),
+            source_author: None,
+            media_url: None,
+            inline_media: None,
+            reply_to_instagram_sender: Some("ig-embed-2".to_string()),
+        })
+        .await;
+
+    let saved2 = repo2.get("default", rec2.id).await.unwrap().unwrap();
+    assert_eq!(saved2.status, RecipeStatus::Ready);
+    assert_eq!(saved2.title, "Stage1仮レシピ保全");
+    assert_eq!(
+        saved2.cover_image.as_deref(),
+        Some(expected_og_cover.as_str())
+    );
+    assert_eq!(
+        *og_on_none.seen_urls.lock().unwrap(),
+        vec!["https://www.instagram.com/p/PHOTO_ONLY_1/".to_string()]
+    );
+    assert_eq!(messenger2.replies.lock().unwrap().len(), 1);
+
+    // 3. EmbedVideoResolver returns error, OR MP4 fetch fails (403 / non-video HTML), OR Stage 2 AI fails ->
+    //    NEVER fails recipe; preserves Stage 1 draft + falls back to OgImageFetcher -> Ready.
+    for (label, resolver, media_fetcher, stage2_ai) in [
+        (
+            "embed_resolver_error",
+            Arc::new(MockEmbedVideoResolver::err("403 Forbidden")) as Arc<dyn EmbedVideoResolver>,
+            Arc::new(MockMediaFetcher::err("unused")) as Arc<dyn MediaFetcher>,
+            None,
+        ),
+        (
+            "mp4_fetch_error",
+            Arc::new(MockEmbedVideoResolver::ok(resolved_mp4_url)) as Arc<dyn EmbedVideoResolver>,
+            Arc::new(MockMediaFetcher::err("403 expired or too large")) as Arc<dyn MediaFetcher>,
+            Some(Ok(sample_extracted("unused", false))),
+        ),
+        (
+            "mp4_returned_html",
+            Arc::new(MockEmbedVideoResolver::ok(resolved_mp4_url)) as Arc<dyn EmbedVideoResolver>,
+            Arc::new(MockMediaFetcher::ok(
+                b"<html>login</html>".to_vec(),
+                "text/html",
+            )) as Arc<dyn MediaFetcher>,
+            Some(Ok(sample_extracted("unused", false))),
+        ),
+        (
+            "stage2_gemini_error",
+            Arc::new(MockEmbedVideoResolver::ok(resolved_mp4_url)) as Arc<dyn EmbedVideoResolver>,
+            Arc::new(MockMediaFetcher::ok(vec![1, 2, 3, 4], "video/mp4")) as Arc<dyn MediaFetcher>,
+            Some(Err("Gemini timeout".to_string())),
+        ),
+    ] {
+        let og_fb = Arc::new(MockOgImageFetcher::ok(raw_og_jpeg.clone(), "image/jpeg"));
+        let p_fb = RecipePipeline::new(
+            repo2.clone(),
+            Arc::new(MockAiClient::new(
+                Some(Ok(sample_extracted(&format!("Stage1保全:{label}"), false))),
+                stage2_ai,
+            )),
+            media_fetcher,
+            Arc::new(MockThumbnailExtractor::returning(None)),
+            Arc::new(RecordingMessenger::default()),
+            "https://magician.example.com".to_string(),
+        )
+        .with_embed_video_resolver(resolver)
+        .with_og_image_fetcher(og_fb.clone());
+
+        let rec = repo2
+            .create(Recipe::new_processing("default", "解析中", None, None))
+            .await
+            .unwrap();
+        p_fb.execute(PipelineJob {
+            recipe_id: rec.id,
+            owner_id: "default".to_string(),
+            caption: Some("フォールバック確認".to_string()),
+            source_url: Some(format!("https://www.instagram.com/reel/FB_{label}/")),
+            source_author: None,
+            media_url: None,
+            inline_media: None,
+            reply_to_instagram_sender: None,
+        })
+        .await;
+
+        let saved = repo2.get("default", rec.id).await.unwrap().unwrap();
+        assert_eq!(saved.status, RecipeStatus::Ready, "failed case: {label}");
+        assert_eq!(saved.title, format!("Stage1保全:{label}"));
+        assert_eq!(
+            saved.cover_image.as_deref(),
+            Some(expected_og_cover.as_str()),
+            "expected og:image fallback for {label}"
+        );
+        assert_eq!(og_fb.seen_urls.lock().unwrap().len(), 1);
+    }
+
+    // 4. Existing user-specified cover_image is preserved even when embed Stage 2 extracts a thumbnail.
+    let rec_user = repo2
+        .create(
+            Recipe::new_processing("default", "手動写真あり", None, None)
+                .with_cover_image(Some(user_cover.clone())),
+        )
+        .await
+        .unwrap();
+    let p_user = RecipePipeline::new(
+        repo2.clone(),
+        Arc::new(MockAiClient::new(
+            Some(Ok(sample_extracted("仮", false))),
+            Some(Ok(sample_extracted("動画解析後も手動写真維持", false))),
+        )),
+        Arc::new(MockMediaFetcher::ok(vec![1, 2, 3], "video/mp4")),
+        Arc::new(MockThumbnailExtractor::returning(Some(
+            stage2_cover.clone(),
+        ))),
+        Arc::new(RecordingMessenger::default()),
+        "https://magician.example.com".to_string(),
+    )
+    .with_embed_video_resolver(Arc::new(MockEmbedVideoResolver::ok(resolved_mp4_url)));
+    p_user
+        .execute(PipelineJob {
+            recipe_id: rec_user.id,
+            owner_id: "default".to_string(),
+            caption: Some("手動カバー維持".to_string()),
+            source_url: Some("https://www.instagram.com/reel/USER_COVER_1/".to_string()),
+            source_author: None,
+            media_url: None,
+            inline_media: None,
+            reply_to_instagram_sender: None,
+        })
+        .await;
+    let saved_user = repo2.get("default", rec_user.id).await.unwrap().unwrap();
+    assert_eq!(saved_user.status, RecipeStatus::Ready);
+    assert_eq!(saved_user.title, "動画解析後も手動写真維持");
+    assert_eq!(saved_user.cover_image.as_deref(), Some(user_cover.as_str()));
+
+    // 5. AUTO_COVER_THUMBNAIL=false (NoopThumbnailExtractor + NoopOgImageFetcher) with embed resolver enabled:
+    //    Stage 2 still enriches recipe accuracy from video, while cover_image remains None.
+    let rec_no_thumb = repo2
+        .create(Recipe::new_processing("default", "解析中", None, None))
+        .await
+        .unwrap();
+    let p_no_thumb = RecipePipeline::new(
+        repo2.clone(),
+        Arc::new(MockAiClient::new(
+            Some(Ok(sample_extracted("仮", false))),
+            Some(Ok(sample_extracted("サムネ無効でも動画レシピ補強", false))),
+        )),
+        Arc::new(MockMediaFetcher::ok(vec![1, 2, 3], "video/mp4")),
+        Arc::new(NoopThumbnailExtractor),
+        Arc::new(RecordingMessenger::default()),
+        "https://magician.example.com".to_string(),
+    )
+    .with_embed_video_resolver(Arc::new(MockEmbedVideoResolver::ok(resolved_mp4_url)))
+    .with_og_image_fetcher(Arc::new(NoopOgImageFetcher));
+    p_no_thumb
+        .execute(PipelineJob {
+            recipe_id: rec_no_thumb.id,
+            owner_id: "default".to_string(),
+            caption: Some("リールURL".to_string()),
+            source_url: Some("https://www.instagram.com/reel/NO_THUMB_1/".to_string()),
+            source_author: None,
+            media_url: None,
+            inline_media: None,
+            reply_to_instagram_sender: None,
+        })
+        .await;
+    let saved_no_thumb = repo2
+        .get("default", rec_no_thumb.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved_no_thumb.status, RecipeStatus::Ready);
+    assert_eq!(saved_no_thumb.title, "サムネ無効でも動画レシピ補強");
+    assert_eq!(saved_no_thumb.cover_image, None);
+}
+
+#[tokio::test]
+async fn pipeline_embed_video_real_ffmpeg_best_frame_extraction() {
+    let probe = std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output();
+    if !matches!(probe, Ok(out) if out.status.success()) {
+        return;
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!("magician-embed-ffmpeg-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let video_path = tmp_dir.join("reel.mp4");
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x240:rate=10:duration=3",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v",
+            "mpeg4",
+        ])
+        .arg(&video_path)
+        .status()
+        .expect("ffmpeg should generate sample reel");
+    assert!(status.success());
+    let mp4_bytes = std::fs::read(&video_path).unwrap();
+    assert!(!mp4_bytes.is_empty());
+
+    let repo = Arc::new(InMemoryRecipeRepository::new());
+    let mut stage2 = sample_extracted("実ffmpeg切り抜きレシピ", false);
+    stage2.cover_timestamp_seconds = Some(1.5);
+    let og_unused = Arc::new(MockOgImageFetcher::ok(
+        b"\xff\xd8\xff\xe0unused-og".to_vec(),
+        "image/jpeg",
+    ));
+    let pipeline = RecipePipeline::new(
+        repo.clone(),
+        Arc::new(MockAiClient::new(
+            Some(Ok(sample_extracted("仮タイトル", false))),
+            Some(Ok(stage2)),
+        )),
+        Arc::new(MockMediaFetcher::ok(mp4_bytes, "video/mp4")),
+        Arc::new(FfmpegThumbnailExtractor::new().with_temp_dir(tmp_dir.clone())),
+        Arc::new(RecordingMessenger::default()),
+        "https://magician.example.com".to_string(),
+    )
+    .with_embed_video_resolver(Arc::new(MockEmbedVideoResolver::ok(
+        "https://instagram.fnrt1-1.fna.fbcdn.net/v/t50.2886-16/sample.mp4?oh=1&oe=2",
+    )))
+    .with_og_image_fetcher(og_unused.clone());
+
+    let rec = repo
+        .create(Recipe::new_processing("default", "解析中", None, None))
+        .await
+        .unwrap();
+    pipeline
+        .execute(PipelineJob {
+            recipe_id: rec.id,
+            owner_id: "default".to_string(),
+            caption: Some("リール".to_string()),
+            source_url: Some("https://www.instagram.com/reel/REAL_FFMPEG_1/".to_string()),
+            source_author: None,
+            media_url: None,
+            inline_media: None,
+            reply_to_instagram_sender: None,
+        })
+        .await;
+
+    let saved = repo.get("default", rec.id).await.unwrap().unwrap();
+    assert_eq!(saved.status, RecipeStatus::Ready);
+    assert_eq!(saved.title, "実ffmpeg切り抜きレシピ");
+    let cover = saved
+        .cover_image
+        .as_deref()
+        .expect("real ffmpeg should extract a JPEG cover from embed MP4");
+    assert!(cover.starts_with("data:image/jpeg;base64,"));
+    assert!(validate_cover_image(cover).is_ok());
+    assert!(og_unused.seen_urls.lock().unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn embed_video_review_regressions_ssrf_mime_parser_and_pipeline_edges() {
+    use magician_backend::gemini::HttpMediaFetcher;
+
+    // 1. build_instagram_embed_url rejects leading backslashes, control chars, and dot segments.
+    for bypassed in [
+        "https://www.instagram.com\\accounts\\..\\reel\\ABC123",
+        "https://www.instagram.com/accounts/.\t./reel/ABC123/",
+        "https://www.instagram.com/reel/ABC123\n/",
+        "https://www.instagram.com/./reel/ABC123/",
+    ] {
+        assert_eq!(
+            build_instagram_embed_url(bypassed),
+            None,
+            "expected None for {bypassed:?}"
+        );
+    }
+
+    // 2. HttpMediaFetcher::fetch_embed_video blocks non-Meta CDN, non-443 port, and IP literals before network.
+    let http_fetcher = HttpMediaFetcher::new(14 * 1024 * 1024).unwrap();
+    for disallowed in [
+        "https://evil.example.com/clip.mp4",
+        "https://scontent.cdninstagram.com:8443/v/clip.mp4",
+        "https://93.184.216.34/clip.mp4",
+        "https://www.instagram.com/accounts/login/",
+    ] {
+        let err = http_fetcher
+            .fetch_embed_video(disallowed)
+            .await
+            .expect_err("disallowed embed video URL must fail with SsrfBlocked");
+        assert!(
+            matches!(err, AiError::SsrfBlocked(_)),
+            "expected SsrfBlocked for {disallowed}, got {err:?}"
+        );
+    }
+
+    // 3. Parser edge cases: UTF-16 surrogate pairs, lone surrogates, control chars, and >8KiB skip.
+    let valid_surrogate = r#"{"video_url":"https:\/\/scontent.cdninstagram.com\/v\/clip.mp4?emoji=\uD83C\uDF5C\u0026ok=1"}"#;
+    let extracted_surrogate = extract_embed_video_url(valid_surrogate).unwrap();
+    assert!(extracted_surrogate.contains("ok=1"));
+
+    let lone_surrogates = r#"{"a":{"video_url":"https://scontent.cdninstagram.com/v/a.mp4?x=\uD83C"},"b":{"video_url":"https://scontent.cdninstagram.com/v/b.mp4?x=\uDF5C"}}"#;
+    assert_eq!(extract_embed_video_url(lone_surrogates), None);
+
+    let control_chars = r#"{"a":{"video_url":"https://scontent.cdninstagram.com/v/a.mp4?x=\u0000"},"b":{"video_url":"https://scontent.cdninstagram.com/v/b.mp4?x=\u000a"}}"#;
+    assert_eq!(extract_embed_video_url(control_chars), None);
+
+    let huge_padding = "a".repeat(9000);
+    let oversized_then_valid = format!(
+        r#"{{"first":{{"video_url":"https://scontent.cdninstagram.com/{huge_padding}"}},"second":{{"video_url":"https://scontent.cdninstagram.com/v/after_huge.mp4"}}}}"#
+    );
+    assert_eq!(
+        extract_embed_video_url(&oversized_then_valid).as_deref(),
+        Some("https://scontent.cdninstagram.com/v/after_huge.mp4")
+    );
+
+    let raw_og_jpeg = b"\xff\xd8\xff\xe0review-og-fallback".to_vec();
+    let expected_og = encode_safe_image_data_url(&raw_og_jpeg).unwrap();
+    let valid_mp4_url = "https://instagram.fnrt1-1.fna.fbcdn.net/v/t50.2886-16/ok.mp4?oh=1&oe=2";
+    let repo = Arc::new(InMemoryRecipeRepository::new());
+
+    // 4. Disallowed URL from custom EmbedVideoResolver is dropped before MediaFetcher; falls back to og:image.
+    let unused_fetcher = Arc::new(MockMediaFetcher::err("must not be called"));
+    let p_bad_url = RecipePipeline::new(
+        repo.clone(),
+        Arc::new(MockAiClient::new(
+            Some(Ok(sample_extracted("不許可URL時Stage1保全", false))),
+            None,
+        )),
+        unused_fetcher.clone(),
+        Arc::new(MockThumbnailExtractor::returning(None)),
+        Arc::new(RecordingMessenger::default()),
+        "https://magician.example.com".to_string(),
+    )
+    .with_embed_video_resolver(Arc::new(MockEmbedVideoResolver::ok(
+        "https://evil.example.com/malicious.mp4",
+    )))
+    .with_og_image_fetcher(Arc::new(MockOgImageFetcher::ok(
+        raw_og_jpeg.clone(),
+        "image/jpeg",
+    )));
+    let rec_bad = repo
+        .create(Recipe::new_processing("default", "解析中", None, None))
+        .await
+        .unwrap();
+    p_bad_url
+        .execute(PipelineJob {
+            recipe_id: rec_bad.id,
+            owner_id: "default".to_string(),
+            caption: Some("キャプション".to_string()),
+            source_url: Some("https://www.instagram.com/reel/BAD_URL_1/".to_string()),
+            source_author: None,
+            media_url: None,
+            inline_media: None,
+            reply_to_instagram_sender: None,
+        })
+        .await;
+    let saved_bad = repo.get("default", rec_bad.id).await.unwrap().unwrap();
+    assert_eq!(saved_bad.status, RecipeStatus::Ready);
+    assert_eq!(saved_bad.cover_image.as_deref(), Some(expected_og.as_str()));
+    assert!(unused_fetcher.fetched_urls.lock().unwrap().is_empty());
+
+    // 5. MIME whitelist rejects application/xml, image/jpeg, application/json; charset=utf-8,
+    //    and unrecognized application/octet-stream, falling back cleanly to Stage 1 + og:image.
+    for (label, bytes, mime) in [
+        ("xml", b"<Error/>".to_vec(), "application/xml"),
+        ("jpeg", b"\xff\xd8\xff\xe0img".to_vec(), "image/jpeg"),
+        (
+            "json_charset",
+            b"{\"error\":true}".to_vec(),
+            "application/json; charset=utf-8",
+        ),
+        (
+            "bad_octet_stream",
+            b"not-a-video-file".to_vec(),
+            "application/octet-stream",
+        ),
+    ] {
+        let p_mime = RecipePipeline::new(
+            repo.clone(),
+            Arc::new(MockAiClient::new(
+                Some(Ok(sample_extracted(&format!("MIME保全:{label}"), false))),
+                Some(Ok(sample_extracted("must not reach AI", false))),
+            )),
+            Arc::new(MockMediaFetcher::ok(bytes, mime)),
+            Arc::new(MockThumbnailExtractor::returning(None)),
+            Arc::new(RecordingMessenger::default()),
+            "https://magician.example.com".to_string(),
+        )
+        .with_embed_video_resolver(Arc::new(MockEmbedVideoResolver::ok(valid_mp4_url)))
+        .with_og_image_fetcher(Arc::new(MockOgImageFetcher::ok(
+            raw_og_jpeg.clone(),
+            "image/jpeg",
+        )));
+        let rec = repo
+            .create(Recipe::new_processing("default", "解析中", None, None))
+            .await
+            .unwrap();
+        p_mime
+            .execute(PipelineJob {
+                recipe_id: rec.id,
+                owner_id: "default".to_string(),
+                caption: Some("MIMEテスト".to_string()),
+                source_url: Some(format!("https://www.instagram.com/reel/MIME_{label}/")),
+                source_author: None,
+                media_url: None,
+                inline_media: None,
+                reply_to_instagram_sender: None,
+            })
+            .await;
+        let saved = repo.get("default", rec.id).await.unwrap().unwrap();
+        assert_eq!(saved.status, RecipeStatus::Ready, "case {label}");
+        assert_eq!(saved.title, format!("MIME保全:{label}"));
+        assert_eq!(saved.cover_image.as_deref(), Some(expected_og.as_str()));
+    }
+
+    // 6. application/octet-stream with valid ISO-BMFF `ftyp` magic bytes normalizes to video/mp4 and runs Stage 2.
+    let ftyp_mp4 = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00".to_vec();
+    let ext_ftyp = Arc::new(MockThumbnailExtractor::returning(None));
+    let og_on_s2_no_thumb = Arc::new(MockOgImageFetcher::ok(raw_og_jpeg.clone(), "image/jpeg"));
+    let p_ftyp = RecipePipeline::new(
+        repo.clone(),
+        Arc::new(MockAiClient::new(
+            Some(Ok(sample_extracted("仮", false))),
+            Some(Ok(sample_extracted("octet-stream動画正規化成功", false))),
+        )),
+        Arc::new(MockMediaFetcher::ok(ftyp_mp4, "application/octet-stream")),
+        ext_ftyp.clone(),
+        Arc::new(RecordingMessenger::default()),
+        "https://magician.example.com".to_string(),
+    )
+    .with_embed_video_resolver(Arc::new(MockEmbedVideoResolver::ok(valid_mp4_url)))
+    .with_og_image_fetcher(og_on_s2_no_thumb.clone());
+    let rec_ftyp = repo
+        .create(Recipe::new_processing("default", "解析中", None, None))
+        .await
+        .unwrap();
+    p_ftyp
+        .execute(PipelineJob {
+            recipe_id: rec_ftyp.id,
+            owner_id: "default".to_string(),
+            caption: Some("動画".to_string()),
+            source_url: Some("https://www.instagram.com/reel/FTYP_OK_1/".to_string()),
+            source_author: None,
+            media_url: None,
+            inline_media: None,
+            reply_to_instagram_sender: None,
+        })
+        .await;
+    let saved_ftyp = repo.get("default", rec_ftyp.id).await.unwrap().unwrap();
+    assert_eq!(saved_ftyp.status, RecipeStatus::Ready);
+    assert_eq!(saved_ftyp.title, "octet-stream動画正規化成功");
+    assert_eq!(
+        *ext_ftyp.seen_mimes.lock().unwrap(),
+        vec!["video/mp4".to_string(), "image/jpeg".to_string()]
+    );
+    // Also confirms: when embed Stage 2 succeeds but ThumbnailExtractor returns None, og:image fallback populates cover!
+    assert_eq!(
+        saved_ftyp.cover_image.as_deref(),
+        Some(expected_og.as_str())
+    );
+    assert_eq!(og_on_s2_no_thumb.seen_urls.lock().unwrap().len(), 1);
+
+    // 7. Stage 1 failure + embed resolver None -> marks Failed with Stage 1 safe Japanese message.
+    let p_s1_fail_none = RecipePipeline::new(
+        repo.clone(),
+        Arc::new(MockAiClient::new(
+            Some(Err("Stage 1 upstream 500".to_string())),
+            None,
+        )),
+        Arc::new(MockMediaFetcher::err("unused")),
+        Arc::new(NoopThumbnailExtractor),
+        Arc::new(RecordingMessenger::default()),
+        "https://magician.example.com".to_string(),
+    )
+    .with_embed_video_resolver(Arc::new(MockEmbedVideoResolver::none()));
+    let rec_s1_fail = repo
+        .create(Recipe::new_processing("default", "解析中", None, None))
+        .await
+        .unwrap();
+    p_s1_fail_none
+        .execute(PipelineJob {
+            recipe_id: rec_s1_fail.id,
+            owner_id: "default".to_string(),
+            caption: Some("URLのみ".to_string()),
+            source_url: Some("https://www.instagram.com/reel/S1_FAIL_NONE/".to_string()),
+            source_author: None,
+            media_url: None,
+            inline_media: None,
+            reply_to_instagram_sender: None,
+        })
+        .await;
+    let saved_s1_fail = repo.get("default", rec_s1_fail.id).await.unwrap().unwrap();
+    assert_eq!(saved_s1_fail.status, RecipeStatus::Failed);
+    assert!(saved_s1_fail
+        .error_message
+        .as_deref()
+        .unwrap_or("")
+        .contains("AIによるレシピ解析に失敗しました"));
+
+    // 8. Stage 1 failure + embed resolver succeeds + Stage 2 succeeds -> recovers to Ready!
+    let p_s1_fail_recover = RecipePipeline::new(
+        repo.clone(),
+        Arc::new(MockAiClient::new(
+            Some(Err("Stage 1 transient error".to_string())),
+            Some(Ok(sample_extracted("動画から救済成功", true))),
+        )),
+        Arc::new(MockMediaFetcher::ok(vec![0, 0, 0, 24], "video/mp4")),
+        Arc::new(NoopThumbnailExtractor),
+        Arc::new(RecordingMessenger::default()),
+        "https://magician.example.com".to_string(),
+    )
+    .with_embed_video_resolver(Arc::new(MockEmbedVideoResolver::ok(valid_mp4_url)));
+    let rec_recover = repo
+        .create(Recipe::new_processing("default", "解析中", None, None))
+        .await
+        .unwrap();
+    p_s1_fail_recover
+        .execute(PipelineJob {
+            recipe_id: rec_recover.id,
+            owner_id: "default".to_string(),
+            caption: Some("URLのみ".to_string()),
+            source_url: Some("https://www.instagram.com/reel/S1_RECOVER/".to_string()),
+            source_author: None,
+            media_url: None,
+            inline_media: None,
+            reply_to_instagram_sender: None,
+        })
+        .await;
+    let saved_recover = repo.get("default", rec_recover.id).await.unwrap().unwrap();
+    assert_eq!(saved_recover.status, RecipeStatus::Ready);
+    assert_eq!(saved_recover.title, "動画から救済成功");
 }
