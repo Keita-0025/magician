@@ -8,6 +8,7 @@ import {
 } from './api';
 import { DEMO_RECIPES, createDemoRecipeFromIngest } from './demoData';
 import { extractTags, filterRecipes } from './filter';
+import { isSafeCoverImageUrl } from './imageCompress';
 import {
   cloneRecipe,
   createStorage,
@@ -15,15 +16,19 @@ import {
   type RecipeStorage,
 } from './storage';
 import type {
+  Ingredient,
   IngestRecipeRequest,
   Recipe,
   RecipeChecklistState,
+  RecipeStep,
   TagCount,
+  UpdateRecipeRequest,
 } from './types';
 
 export type SyncState = 'idle' | 'syncing' | 'online' | 'demo' | 'offline';
 
 const DEMO_OWNER_ID = 'demo-user';
+const MAX_COOK_TIME_MINUTES = 2_147_483_647;
 
 function parseRecipeIdFromHash(hash: string): string | null {
   const match = hash.match(/^#\/recipes\/([^/?#]+)/);
@@ -60,6 +65,133 @@ function toPlainRecipe(recipe: Recipe): Recipe {
 
 function toPlainChecklist(state: RecipeChecklistState): RecipeChecklistState {
   return normalizeChecklist($state.snapshot(state) as RecipeChecklistState);
+}
+
+function buildNormalizedUpdatePatch(patch: UpdateRecipeRequest): UpdateRecipeRequest | null {
+  const normalized: UpdateRecipeRequest = {};
+
+  if ('title' in patch && patch.title !== undefined) {
+    const title = String(patch.title).trim();
+    if (!title) return null;
+    normalized.title = title;
+  }
+
+  if ('summary' in patch && patch.summary !== undefined) {
+    normalized.summary = String(patch.summary).trim();
+  }
+
+  if ('servings' in patch && patch.servings !== undefined) {
+    const servings = Number(patch.servings);
+    if (!Number.isFinite(servings) || servings <= 0) return null;
+    normalized.servings = servings;
+  }
+
+  if ('cook_time_minutes' in patch && patch.cook_time_minutes !== undefined) {
+    if (patch.cook_time_minutes === null) {
+      normalized.cook_time_minutes = null;
+    } else {
+      const minutes = Number(patch.cook_time_minutes);
+      if (!Number.isInteger(minutes) || minutes < 0 || minutes > MAX_COOK_TIME_MINUTES) {
+        return null;
+      }
+      normalized.cook_time_minutes = minutes;
+    }
+  }
+
+  if ('tags' in patch && patch.tags !== undefined) {
+    const seen = new Set<string>();
+    const cleanedTags: string[] = [];
+    for (const rawTag of patch.tags) {
+      const tag = String(rawTag).trim();
+      if (tag && !seen.has(tag)) {
+        seen.add(tag);
+        cleanedTags.push(tag);
+      }
+    }
+    normalized.tags = cleanedTags;
+  }
+
+  if ('ingredients' in patch && patch.ingredients !== undefined) {
+    const cleanedIngredients: Ingredient[] = [];
+    for (const item of patch.ingredients) {
+      const rawAmount = item.amount;
+      let parsedAmount: number | null;
+      if (rawAmount === null || rawAmount === undefined) {
+        parsedAmount = null;
+      } else {
+        const numericAmount = Number(rawAmount);
+        if (!Number.isFinite(numericAmount) || numericAmount < 0) {
+          return null;
+        }
+        parsedAmount = numericAmount;
+      }
+
+      const name = String(item.name ?? '').trim();
+      if (name.length === 0) {
+        continue;
+      }
+
+      const noteText =
+        item.note === null || item.note === undefined ? null : String(item.note).trim() || null;
+      const groupText =
+        item.group === null || item.group === undefined
+          ? null
+          : String(item.group).trim() || null;
+
+      cleanedIngredients.push({
+        name,
+        amount: parsedAmount,
+        unit: String(item.unit ?? '').trim(),
+        note: noteText,
+        group: groupText,
+      });
+    }
+    normalized.ingredients = cleanedIngredients;
+  }
+
+  if ('steps' in patch && patch.steps !== undefined) {
+    const cleanedSteps: RecipeStep[] = patch.steps
+      .map((step) => {
+        const tipText =
+          step.tip === null || step.tip === undefined ? null : String(step.tip).trim() || null;
+        return {
+          order: Number(step.order),
+          instruction: String(step.instruction ?? '').trim(),
+          tip: tipText,
+        };
+      })
+      .filter((step) => step.instruction.length > 0)
+      .map((step, index) => ({
+        ...step,
+        order: index + 1,
+      }));
+    normalized.steps = cleanedSteps;
+  }
+
+  if ('cover_image' in patch && patch.cover_image !== undefined) {
+    if (patch.cover_image === null) {
+      normalized.cover_image = null;
+    } else {
+      const trimmed = String(patch.cover_image).trim();
+      if (!trimmed) {
+        normalized.cover_image = null;
+      } else if (!isSafeCoverImageUrl(trimmed)) {
+        return null;
+      } else {
+        normalized.cover_image = trimmed;
+      }
+    }
+  }
+
+  if ('is_favorite' in patch && patch.is_favorite !== undefined) {
+    normalized.is_favorite = Boolean(patch.is_favorite);
+  }
+
+  if ('memo' in patch && patch.memo !== undefined) {
+    normalized.memo = String(patch.memo);
+  }
+
+  return normalized;
 }
 
 export class RecipeStore {
@@ -110,9 +242,20 @@ export class RecipeStore {
   private syncingPromise: Promise<void> | null = null;
   private detailRequestSeq = 0;
   private checklistRequestSeq = 0;
+  private recipeMutationSeq = new Map<string, number>();
 
   constructor(storage: RecipeStorage = createStorage()) {
     this.storage = storage;
+  }
+
+  private bumpRecipeMutation(id: string): number {
+    const next = (this.recipeMutationSeq.get(id) ?? 0) + 1;
+    this.recipeMutationSeq.set(id, next);
+    return next;
+  }
+
+  private isLatestRecipeMutation(id: string, seq: number): boolean {
+    return this.recipeMutationSeq.get(id) === seq;
   }
 
   async init(): Promise<void> {
@@ -242,10 +385,23 @@ export class RecipeStore {
         const plainIncoming = stripDemoRecipes(response.recipes).map(cloneRecipe);
 
         if (isFullSync) {
+          const affectedIds = new Set<string>(this.recipeMutationSeq.keys());
+          for (const item of this.recipes) {
+            affectedIds.add(item.id);
+          }
+          for (const item of plainIncoming) {
+            affectedIds.add(item.id);
+          }
+          for (const affectedId of affectedIds) {
+            this.bumpRecipeMutation(affectedId);
+          }
           await this.storage.replaceRecipes(plainIncoming);
           await this.storage.setLastSyncedAt(response.server_time);
           this.recipes = sortByUpdatedDesc(plainIncoming);
         } else {
+          for (const item of plainIncoming) {
+            this.bumpRecipeMutation(item.id);
+          }
           const currentReal = stripDemoRecipes(this.recipes).map(toPlainRecipe);
           const merged = mergeRecipeList(currentReal, plainIncoming);
           if (plainIncoming.length > 0) {
@@ -287,18 +443,23 @@ export class RecipeStore {
 
   private async fetchSingleRecipe(id: string): Promise<void> {
     const seq = ++this.detailRequestSeq;
+    const mutationSeqAtStart = this.recipeMutationSeq.get(id) ?? 0;
     const isCurrent = () => this.detailRequestSeq === seq && this.selectedRecipeId === id;
 
     this.loadingDetail = !this.recipes.some((r) => r.id === id);
     try {
       const fresh = await apiFetchRecipe(id);
-      const plainFresh = cloneRecipe(fresh);
-      const nonDemo = stripDemoRecipes(this.recipes).map(toPlainRecipe);
-      this.recipes = mergeRecipeList(nonDemo, [plainFresh]);
-      await this.storage.upsertRecipe(plainFresh);
-      this.updatePolling();
+      if ((this.recipeMutationSeq.get(id) ?? 0) === mutationSeqAtStart) {
+        const plainFresh = cloneRecipe(fresh);
+        this.bumpRecipeMutation(id);
+        const nonDemo = stripDemoRecipes(this.recipes).map(toPlainRecipe);
+        this.recipes = mergeRecipeList(nonDemo, [plainFresh]);
+        await this.storage.upsertRecipe(plainFresh);
+        this.updatePolling();
+      }
     } catch (err) {
       if (err instanceof ApiError && err.status === 404) {
+        this.bumpRecipeMutation(id);
         this.recipes = this.recipes.filter((r) => r.id !== id);
         await this.storage.deleteRecipe(id);
         this.updatePolling();
@@ -338,6 +499,7 @@ export class RecipeStore {
     const target = this.recipes.find((r) => r.id === id);
     if (!target) return;
 
+    const seq = this.bumpRecipeMutation(id);
     const plainTarget = toPlainRecipe(target);
     const nextFavorite = !plainTarget.is_favorite;
     const optimistic: Recipe = {
@@ -354,8 +516,10 @@ export class RecipeStore {
     if (this.syncState === 'online') {
       try {
         const saved = cloneRecipe(await apiUpdateRecipe(id, { is_favorite: nextFavorite }));
-        this.recipes = mergeRecipeList(stripDemoRecipes(this.recipes), [saved]);
-        await this.storage.upsertRecipe(saved);
+        if (this.isLatestRecipeMutation(id, seq)) {
+          this.recipes = mergeRecipeList(stripDemoRecipes(this.recipes), [saved]);
+          await this.storage.upsertRecipe(saved);
+        }
       } catch {
         this.showToast('通信できなかったため端末内にのみ保存しました');
       }
@@ -366,6 +530,7 @@ export class RecipeStore {
     const target = this.recipes.find((r) => r.id === id);
     if (!target) return false;
 
+    const seq = this.bumpRecipeMutation(id);
     const plainTarget = toPlainRecipe(target);
     const optimistic: Recipe = {
       ...plainTarget,
@@ -381,13 +546,77 @@ export class RecipeStore {
     if (this.syncState === 'online') {
       try {
         const saved = cloneRecipe(await apiUpdateRecipe(id, { memo }));
-        this.recipes = mergeRecipeList(stripDemoRecipes(this.recipes), [saved]);
-        await this.storage.upsertRecipe(saved);
+        if (this.isLatestRecipeMutation(id, seq)) {
+          this.recipes = mergeRecipeList(stripDemoRecipes(this.recipes), [saved]);
+          await this.storage.upsertRecipe(saved);
+        }
       } catch {
         this.showToast('メモを端末内に保存しました（オフライン）');
       }
     }
     return true;
+  }
+
+  async updateRecipe(id: string, patch: UpdateRecipeRequest): Promise<boolean> {
+    const target = this.recipes.find((r) => r.id === id);
+    if (!target) return false;
+
+    const normalizedPatch = buildNormalizedUpdatePatch(patch);
+    if (!normalizedPatch) return false;
+
+    const previous = toPlainRecipe(target);
+
+    if (this.syncState === 'demo' || previous.owner_id === DEMO_OWNER_ID) {
+      this.bumpRecipeMutation(id);
+      const optimistic = cloneRecipe({
+        ...previous,
+        ...normalizedPatch,
+        updated_at: new Date().toISOString(),
+      });
+      this.recipes = mergeRecipeList(this.recipes, [optimistic]);
+      this.showToast('レシピを保存しました（デモ）');
+      return true;
+    }
+
+    if (this.syncState === 'offline') {
+      this.showToast('オフラインのためレシピを保存できませんでした');
+      return false;
+    }
+
+    const seq = this.bumpRecipeMutation(id);
+    const optimistic = cloneRecipe({
+      ...previous,
+      ...normalizedPatch,
+      updated_at: new Date().toISOString(),
+    });
+
+    this.recipes = mergeRecipeList(this.recipes, [optimistic]);
+    await this.storage.upsertRecipe(optimistic);
+
+    try {
+      const saved = cloneRecipe(await apiUpdateRecipe(id, normalizedPatch));
+      if (this.isLatestRecipeMutation(id, seq)) {
+        this.recipes = mergeRecipeList(stripDemoRecipes(this.recipes), [saved]);
+        await this.storage.upsertRecipe(saved);
+      }
+      this.showToast('レシピを保存しました');
+      return true;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        this.bumpRecipeMutation(id);
+        this.recipes = this.recipes.filter((r) => r.id !== id);
+        await this.storage.deleteRecipe(id);
+        this.updatePolling();
+        this.showToast('このレシピはすでに削除されています');
+        return false;
+      }
+      if (this.isLatestRecipeMutation(id, seq) && this.recipes.some((r) => r.id === id)) {
+        this.recipes = mergeRecipeList(this.recipes, [previous]);
+        await this.storage.upsertRecipe(previous);
+      }
+      this.showToast('レシピの保存に失敗しました');
+      return false;
+    }
   }
 
   async removeRecipe(id: string): Promise<void> {
@@ -403,6 +632,7 @@ export class RecipeStore {
       }
     }
 
+    this.bumpRecipeMutation(id);
     this.recipes = this.recipes.filter((r) => r.id !== id);
     await this.storage.deleteRecipe(id);
     if (this.selectedRecipeId === id) {

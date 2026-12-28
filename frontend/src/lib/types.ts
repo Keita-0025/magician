@@ -26,6 +26,7 @@ export interface Recipe {
   steps: RecipeStep[];
   source_url: string | null;
   source_author: string | null;
+  cover_image: string | null;
   is_generated_recipe: boolean;
   is_favorite: boolean;
   memo: string;
@@ -47,6 +48,7 @@ export interface IngestRecipeRequest {
   image_base64?: string;
   image_mime_type?: string;
   media_url?: string;
+  cover_image?: string;
 }
 
 export interface UpdateRecipeRequest {
@@ -57,6 +59,7 @@ export interface UpdateRecipeRequest {
   tags?: string[];
   ingredients?: Ingredient[];
   steps?: RecipeStep[];
+  cover_image?: string | null;
   is_favorite?: boolean;
   memo?: string;
 }

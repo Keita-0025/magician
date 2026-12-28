@@ -64,6 +64,10 @@ export function cloneRecipe(recipe: Recipe): Recipe {
       recipe.source_author === null || recipe.source_author === undefined
         ? null
         : String(recipe.source_author),
+    cover_image:
+      recipe.cover_image === null || recipe.cover_image === undefined
+        ? null
+        : String(recipe.cover_image),
     is_generated_recipe: Boolean(recipe.is_generated_recipe),
     is_favorite: Boolean(recipe.is_favorite),
     memo: String(recipe.memo ?? ''),

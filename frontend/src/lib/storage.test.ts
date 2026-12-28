@@ -159,4 +159,46 @@ describe('createStorage', () => {
       completedSteps: [2],
     });
   });
+
+  it('round-trips cover_image cleanly for both string and null values', async () => {
+    const storage = createStorage({ forceMemory: true });
+    const coverDataUrl = 'data:image/webp;base64,UklGRh4AAABXRUJQ';
+    const withCover = {
+      ...DEMO_RECIPES[0],
+      id: 'cover-1',
+      cover_image: coverDataUrl,
+    };
+    const withoutCover = {
+      ...DEMO_RECIPES[1],
+      id: 'cover-2',
+      cover_image: null,
+    };
+
+    await storage.upsertRecipes([withCover, withoutCover]);
+    expect((await storage.getRecipe('cover-1'))?.cover_image).toBe(coverDataUrl);
+    expect((await storage.getRecipe('cover-2'))?.cover_image).toBeNull();
+
+    // Clearing cover_image to null persists cleanly
+    await storage.upsertRecipe({ ...withCover, cover_image: null });
+    expect((await storage.getRecipe('cover-1'))?.cover_image).toBeNull();
+  });
+
+  it('normalizes legacy records missing the cover_image property to cover_image: null', async () => {
+    const storage = createStorage({ forceMemory: true });
+    const legacyRecord = { ...DEMO_RECIPES[0], id: 'legacy-no-cover' } as Record<string, unknown>;
+    delete legacyRecord.cover_image;
+    expect('cover_image' in legacyRecord).toBe(false);
+
+    await storage.upsertRecipe(legacyRecord as unknown as (typeof DEMO_RECIPES)[number]);
+
+    const loaded = await storage.getRecipe('legacy-no-cover');
+    expect(loaded).not.toBeNull();
+    expect('cover_image' in loaded!).toBe(true);
+    expect(loaded?.cover_image).toBeNull();
+
+    const all = await storage.getAllRecipes();
+    expect(all).toHaveLength(1);
+    expect('cover_image' in all[0]).toBe(true);
+    expect(all[0].cover_image).toBeNull();
+  });
 });
