@@ -54,6 +54,7 @@
   }
 
   let lastRecipeId = '';
+  let memoSaveSeq = 0;
   $effect(() => {
     const id = recipe.id;
     const nextServings = normalizeBaseServings(recipe.servings);
@@ -61,6 +62,7 @@
 
     if (id !== lastRecipeId) {
       lastRecipeId = id;
+      memoSaveSeq += 1;
       servingsCustomized = false;
       targetServings = nextServings;
       if (unsavedMemo !== null && unsavedMemo !== undefined) {
@@ -230,23 +232,27 @@
 
   async function handleSaveMemo(): Promise<void> {
     const targetId = recipe.id;
+    const submittedDraft = memoDraft;
+    const saveSeq = ++memoSaveSeq;
     memoSaving = true;
     memoSaved = false;
     try {
-      const ok = await onSaveMemo(targetId, memoDraft);
-      if (recipe.id !== targetId) return;
+      const ok = await onSaveMemo(targetId, submittedDraft);
+      if (recipe.id !== targetId || saveSeq !== memoSaveSeq) return;
       if (ok) {
-        memoEdited = false;
-        memoSaved = true;
+        if (memoDraft === submittedDraft) {
+          memoEdited = false;
+          memoSaved = true;
+        }
       } else {
         onNotify('メモを保存できませんでした');
       }
     } catch {
-      if (recipe.id === targetId) {
+      if (recipe.id === targetId && saveSeq === memoSaveSeq) {
         onNotify('メモの保存に失敗しました');
       }
     } finally {
-      if (recipe.id === targetId) {
+      if (recipe.id === targetId && saveSeq === memoSaveSeq) {
         memoSaving = false;
       }
     }

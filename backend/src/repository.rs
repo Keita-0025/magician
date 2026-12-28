@@ -19,6 +19,8 @@ use crate::domain::{
 pub enum RepoError {
     #[error("validation error: {0}")]
     Validation(#[from] ValidationError),
+    #[error("conflict: {0}")]
+    Conflict(String),
     #[error("duplicate source message id: {0}")]
     DuplicateSourceMessage(String),
     #[error("database error: {0}")]
@@ -412,6 +414,17 @@ impl RecipeRepository for PgRecipeRepository {
         };
 
         let mut recipe = row_to_recipe(&row)?;
+        if matches!(
+            recipe.status,
+            RecipeStatus::Processing | RecipeStatus::Enriching
+        ) && patch.touches_extracted_fields()
+        {
+            tx.rollback().await?;
+            return Err(RepoError::Conflict(
+                "cannot modify extracted recipe fields while AI extraction is in progress"
+                    .to_string(),
+            ));
+        }
         let now = Utc::now();
         patch.apply_to(&mut recipe, now)?;
 
@@ -666,6 +679,16 @@ impl RecipeRepository for InMemoryRecipeRepository {
         let Some(recipe) = guard.get_mut(&id).filter(|r| r.owner_id == owner_id) else {
             return Ok(None);
         };
+        if matches!(
+            recipe.status,
+            RecipeStatus::Processing | RecipeStatus::Enriching
+        ) && patch.touches_extracted_fields()
+        {
+            return Err(RepoError::Conflict(
+                "cannot modify extracted recipe fields while AI extraction is in progress"
+                    .to_string(),
+            ));
+        }
 
         let now = next_updated_at(recipe.updated_at);
         patch.apply_to(recipe, now)?;

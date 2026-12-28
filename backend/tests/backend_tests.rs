@@ -1452,6 +1452,7 @@ async fn patch_cook_time_null_and_default_owner_fallback() {
 
     let mut r = Recipe::new_processing("default", "味噌汁", None, None);
     r.cook_time_minutes = Some(10);
+    r.status = RecipeStatus::Ready;
     let r = repo.create(r).await.unwrap();
 
     // Whitespace-only X-Owner-Id falls back to default_owner_id ("default").
@@ -2364,6 +2365,85 @@ async fn postgres_repository_roundtrip_if_configured() {
         Some(sample_jpeg_data_url.as_str())
     );
 
+    // While processing or enriching, Postgres rejects extracted-field PATCH with Conflict
+    // while still permitting memo, is_favorite, and cover_image updates.
+    for pending_status in [RecipeStatus::Processing, RecipeStatus::Enriching] {
+        let mut pending = Recipe::new_processing(&owner_a, "PG解析中レシピ", None, None);
+        pending.status = pending_status;
+        let pending = pg_repo.create(pending).await.expect("pg create pending");
+
+        for extracted_patch in [
+            RecipePatch {
+                title: Some("書き換え不可".to_string()),
+                ..RecipePatch::default()
+            },
+            RecipePatch {
+                summary: Some("概要変更不可".to_string()),
+                ..RecipePatch::default()
+            },
+            RecipePatch {
+                servings: Some(4.0),
+                ..RecipePatch::default()
+            },
+            RecipePatch {
+                cook_time_minutes: Some(Some(30)),
+                ..RecipePatch::default()
+            },
+            RecipePatch {
+                tags: Some(vec!["禁止".to_string()]),
+                ..RecipePatch::default()
+            },
+            RecipePatch {
+                ingredients: Some(vec![Ingredient {
+                    name: "塩".to_string(),
+                    amount: Some(1.0),
+                    unit: "g".to_string(),
+                    note: None,
+                    group: None,
+                }]),
+                ..RecipePatch::default()
+            },
+            RecipePatch {
+                steps: Some(vec![RecipeStep {
+                    order: 1,
+                    instruction: "手順変更不可".to_string(),
+                    tip: None,
+                }]),
+                ..RecipePatch::default()
+            },
+        ] {
+            let err = pg_repo
+                .patch(&owner_a, pending.id, extracted_patch)
+                .await
+                .expect_err("extracted field PATCH must fail with Conflict while pending");
+            assert!(matches!(err, RepoError::Conflict(_)));
+        }
+
+        let allowed = pg_repo
+            .patch(
+                &owner_a,
+                pending.id,
+                RecipePatch {
+                    memo: Some("解析中メモOK".to_string()),
+                    is_favorite: Some(true),
+                    cover_image: Some(Some(sample_jpeg_data_url.clone())),
+                    ..RecipePatch::default()
+                },
+            )
+            .await
+            .expect("memo/is_favorite/cover_image PATCH must succeed while pending")
+            .unwrap();
+        assert_eq!(allowed.title, "PG解析中レシピ");
+        assert_eq!(allowed.memo, "解析中メモOK");
+        assert!(allowed.is_favorite);
+        assert_eq!(
+            allowed.cover_image.as_deref(),
+            Some(sample_jpeg_data_url.as_str())
+        );
+
+        assert!(pg_repo.delete(&owner_a, pending.id).await.unwrap());
+    }
+
     // Cross-owner delete returns false; owner delete removes rows cleanly.
     assert!(!pg_repo.delete(&owner_a, r_b.id).await.unwrap());
     assert!(pg_repo.delete(&owner_a, r1.id).await.unwrap());
@@ -2653,4 +2733,117 @@ async fn instagram_webhook_never_persists_cover_image() {
     assert_eq!(final_recipe.status, RecipeStatus::Ready);
     assert_eq!(final_recipe.title, "完成パスタ");
     assert_eq!(final_recipe.cover_image, None);
+}
+
+#[tokio::test]
+async fn patch_rejects_extracted_fields_while_processing_or_enriching_with_conflict() {
+    let (app, repo, _dispatcher) = make_test_app();
+    let valid_jpeg = format!(
+        "data:image/jpeg;base64,{}",
+        BASE64_STANDARD.encode(b"\xff\xd8\xff\xe0jpeg-bytes")
+    );
+
+    for pending_status in [RecipeStatus::Processing, RecipeStatus::Enriching] {
+        let mut recipe = Recipe::new_processing("alice", "解析中の料理", None, None);
+        recipe.status = pending_status;
+        let created = repo.create(recipe).await.unwrap();
+
+        let forbidden_payloads = vec![
+            json!({ "title": "上書きタイトル" }),
+            json!({ "summary": "上書き概要" }),
+            json!({ "servings": 4 }),
+            json!({ "cook_time_minutes": 25 }),
+            json!({ "cook_time_minutes": null }),
+            json!({ "tags": ["時短"] }),
+            json!({ "ingredients": [{ "name": "塩", "amount": 1, "unit": "g" }] }),
+            json!({ "steps": [{ "order": 1, "instruction": "混ぜる" }] }),
+            json!({ "title": "混在パッチ", "memo": "メモも同時" }),
+        ];
+
+        for payload in forbidden_payloads {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::patch(format!("/api/recipes/{}", created.id))
+                        .header("content-type", "application/json")
+                        .header("x-owner-id", "alice")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::CONFLICT,
+                "expected 409 Conflict for status={pending_status} payload={payload}"
+            );
+        }
+
+        // Another owner must receive 404 Not Found (never 409 Conflict leaking status).
+        let other_owner_resp = app
+            .clone()
+            .oneshot(
+                Request::patch(format!("/api/recipes/{}", created.id))
+                    .header("content-type", "application/json")
+                    .header("x-owner-id", "bob")
+                    .body(Body::from(json!({ "title": "他オーナー書換" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(other_owner_resp.status(), StatusCode::NOT_FOUND);
+
+        // Verify none of the rejected patches mutated the stored record.
+        let unchanged = repo.get("alice", created.id).await.unwrap().unwrap();
+        assert_eq!(unchanged.title, "解析中の料理");
+        assert_eq!(unchanged.memo, "");
+
+        // Non-extracted fields (memo, is_favorite, cover_image) remain editable while pending.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::patch(format!("/api/recipes/{}", created.id))
+                    .header("content-type", "application/json")
+                    .header("x-owner-id", "alice")
+                    .body(Body::from(
+                        json!({
+                            "memo": "解析中でもメモ保存OK",
+                            "is_favorite": true,
+                            "cover_image": valid_jpeg
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = read_json(resp).await;
+        assert_eq!(body["memo"], "解析中でもメモ保存OK");
+        assert_eq!(body["is_favorite"], true);
+        assert_eq!(body["cover_image"].as_str(), Some(valid_jpeg.as_str()));
+        assert_eq!(body["title"], "解析中の料理");
+    }
+
+    // Once failed or ready, extracted fields can be edited via PATCH.
+    for editable_status in [RecipeStatus::Failed, RecipeStatus::Ready] {
+        let mut recipe = Recipe::new_processing("alice", "編集可能料理", None, None);
+        recipe.status = editable_status;
+        let created = repo.create(recipe).await.unwrap();
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::patch(format!("/api/recipes/{}", created.id))
+                    .header("content-type", "application/json")
+                    .header("x-owner-id", "alice")
+                    .body(Body::from(json!({ "title": "編集後タイトル" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = read_json(resp).await;
+        assert_eq!(body["title"], "編集後タイトル");
+    }
 }

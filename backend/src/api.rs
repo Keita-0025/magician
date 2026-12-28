@@ -76,6 +76,13 @@ impl ApiError {
         }
     }
 
+    pub fn conflict(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            message: msg.into(),
+        }
+    }
+
     pub fn internal(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -88,6 +95,7 @@ impl From<RepoError> for ApiError {
     fn from(err: RepoError) -> Self {
         match err {
             RepoError::Validation(v) => Self::bad_request(v.to_string()),
+            RepoError::Conflict(msg) => Self::conflict(msg),
             other => {
                 error!(error = %other, "repository operation failed");
                 Self::internal("internal storage error")

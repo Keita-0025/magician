@@ -1108,4 +1108,582 @@ describe('RecipeStore', () => {
 
     store.destroy();
   });
+
+  it('discards stale fetchSingleRecipe response so enriching detail GET never rolls back ready from syncWithServer', async () => {
+    const storage = createStructuredCloneEnforcingStorage();
+    const enriching = makeRealRecipe({
+      id: 'enr-detail-race',
+      title: '解析中レシピ',
+      status: 'enriching',
+      updated_at: '2026-12-27T12:00:00Z',
+    });
+    const readyFromDiff = makeRealRecipe({
+      id: 'enr-detail-race',
+      title: '解析完了レシピ',
+      status: 'ready',
+      updated_at: '2026-12-27T12:01:00Z',
+    });
+
+    let resolveDetailGet: ((res: Response) => void) | null = null;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string, init?: RequestInit) => {
+        if (input === '/api/recipes' && init?.method === 'GET') {
+          return Promise.resolve(
+            jsonResponse({ recipes: [enriching], server_time: '2026-12-27T12:00:00Z' }),
+          );
+        }
+        if (input === '/api/recipes/enr-detail-race' && init?.method === 'GET') {
+          return new Promise<Response>((resolve) => {
+            resolveDetailGet = resolve;
+          });
+        }
+        if (input.startsWith('/api/recipes?updated_since=') && init?.method === 'GET') {
+          return Promise.resolve(
+            jsonResponse({ recipes: [readyFromDiff], server_time: '2026-12-27T12:02:00Z' }),
+          );
+        }
+        return Promise.resolve(jsonResponse({}, 404));
+      }),
+    );
+
+    const store = new RecipeStore(storage);
+    await store.init();
+
+    // 1. Navigate to enriching recipe -> kicks off fetchSingleRecipe.
+    store.navigateToRecipe('enr-detail-race');
+    await vi.waitFor(() => {
+      expect(resolveDetailGet).not.toBeNull();
+    });
+
+    // 2. Differential sync completes first and upgrades recipe to ready.
+    await store.syncWithServer({ silent: true });
+    expect(store.recipes[0].status).toBe('ready');
+    expect(store.recipes[0].title).toBe('解析完了レシピ');
+
+    // 3. Stale detail GET finally returns enriching -> must be discarded in memory and IndexedDB.
+    resolveDetailGet!(jsonResponse(enriching));
+    // Drain full Response.json() + apiFetchRecipe + storage async chain.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(store.recipes[0].status).toBe('ready');
+    expect(store.recipes[0].title).toBe('解析完了レシピ');
+    const stored = await storage.getRecipe('enr-detail-race');
+    expect(stored?.status).toBe('ready');
+    expect(stored?.title).toBe('解析完了レシピ');
+
+    store.destroy();
+  });
+
+  it('preserves offline-saved memo and favorite by auto-merging them into subsequent updateRecipe PATCH after reconnect', async () => {
+    const storage = createStructuredCloneEnforcingStorage();
+    const initial = makeRealRecipe({
+      id: 'off-merge-1',
+      title: '元の料理名',
+      memo: '元のメモ',
+      is_favorite: false,
+      updated_at: '2026-12-27T10:00:00Z',
+    });
+    await storage.upsertRecipe(initial);
+    await storage.setLastSyncedAt('2026-12-27T10:00:00Z');
+
+    let online = false;
+    let serverRecipe = { ...initial };
+    const patchBodies: Array<Record<string, unknown>> = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string, init?: RequestInit) => {
+        if (!online) {
+          throw new TypeError('offline');
+        }
+        if (input === '/api/recipes/off-merge-1' && init?.method === 'PATCH') {
+          const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+          patchBodies.push(body);
+          serverRecipe = {
+            ...serverRecipe,
+            ...body,
+            updated_at: '2026-12-27T12:30:00Z',
+          };
+          return jsonResponse(serverRecipe);
+        }
+        if (input === '/api/recipes' && init?.method === 'GET') {
+          return jsonResponse({ recipes: [serverRecipe], server_time: '2026-12-27T12:35:00Z' });
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    const store = new RecipeStore(storage);
+    await store.init();
+    expect(store.syncState).toBe('offline');
+
+    // Save memo and favorite while offline (stored locally only).
+    await store.saveMemo('off-merge-1', 'オフラインで書いたメモ');
+    await store.toggleFavorite('off-merge-1');
+    expect(store.recipes[0].memo).toBe('オフラインで書いたメモ');
+    expect(store.recipes[0].is_favorite).toBe(true);
+    expect(patchBodies).toEqual([]);
+
+    // Reconnect and update only the title via updateRecipe -> unsynced memo/favorite must merge into PATCH.
+    online = true;
+    const saved = await store.updateRecipe('off-merge-1', { title: '復帰後に変更した料理名' });
+    expect(patchBodies).toHaveLength(1);
+    expect(patchBodies[0]).toEqual({
+      title: '復帰後に変更した料理名',
+      memo: 'オフラインで書いたメモ',
+      is_favorite: true,
+    });
+    expect(saved.title).toBe('復帰後に変更した料理名');
+    expect(saved.memo).toBe('オフラインで書いたメモ');
+    expect(saved.is_favorite).toBe(true);
+    expect(store.recipes[0].memo).toBe('オフラインで書いたメモ');
+    expect(store.recipes[0].is_favorite).toBe(true);
+    expect((await storage.getRecipe('off-merge-1'))?.memo).toBe('オフラインで書いたメモ');
+    expect((await storage.getRecipe('off-merge-1'))?.is_favorite).toBe(true);
+
+    // Unsynced flags are cleared after success -> next title-only PATCH does not re-send memo/is_favorite.
+    await store.updateRecipe('off-merge-1', { title: '2回目のタイトル変更' });
+    expect(patchBodies).toHaveLength(2);
+    expect(patchBodies[1]).toEqual({ title: '2回目のタイトル変更' });
+
+    // Even when starting online, a failed memo/favorite PATCH must record unsynced local fields
+    // and survive syncWithServer + subsequent updateRecipe merge after reconnect.
+    online = false;
+    await store.saveMemo('off-merge-1', '通信失敗で端末保存したメモ');
+    await store.toggleFavorite('off-merge-1'); // true -> false
+    expect(store.recipes[0].memo).toBe('通信失敗で端末保存したメモ');
+    expect(store.recipes[0].is_favorite).toBe(false);
+
+    online = true;
+    await store.syncWithServer({ silent: false });
+    expect(store.recipes[0].memo).toBe('通信失敗で端末保存したメモ');
+    expect(store.recipes[0].is_favorite).toBe(false);
+
+    const savedAfterFailure = await store.updateRecipe('off-merge-1', {
+      title: '再復帰後のタイトル更新',
+    });
+    expect(patchBodies).toHaveLength(3);
+    expect(patchBodies[2]).toEqual({
+      title: '再復帰後のタイトル更新',
+      memo: '通信失敗で端末保存したメモ',
+      is_favorite: false,
+    });
+    expect(savedAfterFailure.memo).toBe('通信失敗で端末保存したメモ');
+    expect(savedAfterFailure.is_favorite).toBe(false);
+
+    store.destroy();
+  });
+
+  it('clears deletedRecipeIds when an offline-deleted recipe resurrects on sync so checklist resets on subsequent edit', async () => {
+    const storage = createStructuredCloneEnforcingStorage();
+    const initial = makeRealRecipe({
+      id: 'resurrect-1',
+      title: '復活するレシピ',
+      updated_at: '2026-12-27T10:00:00Z',
+    });
+    await storage.upsertRecipe(initial);
+    await storage.setLastSyncedAt('2026-12-27T10:00:00Z');
+
+    let online = false;
+    let serverRecipe = { ...initial };
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string, init?: RequestInit) => {
+        if (!online) {
+          throw new TypeError('offline');
+        }
+        if (input === '/api/recipes' && init?.method === 'GET') {
+          return jsonResponse({ recipes: [serverRecipe], server_time: '2026-12-27T12:00:00Z' });
+        }
+        if (input === '/api/recipes/resurrect-1' && init?.method === 'GET') {
+          // Reject detail GET so syncWithServer alone must clear deletedRecipeIds.
+          throw new TypeError('detail endpoint unavailable');
+        }
+        if (input === '/api/recipes/resurrect-1' && init?.method === 'PATCH') {
+          const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+          serverRecipe = {
+            ...serverRecipe,
+            ...body,
+            updated_at: '2026-12-27T12:05:00Z',
+          };
+          return jsonResponse(serverRecipe);
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    const store = new RecipeStore(storage);
+    await store.init();
+    expect(store.syncState).toBe('offline');
+
+    // Check ingredients & steps, then delete while offline (no server DELETE sent).
+    store.navigateToRecipe('resurrect-1');
+    await store.loadChecklist('resurrect-1');
+    await store.toggleIngredientCheck('resurrect-1', 0);
+    await store.toggleStepComplete('resurrect-1', 1);
+    await store.removeRecipe('resurrect-1');
+    expect(store.recipes).toEqual([]);
+    expect(store.checklist).toEqual({
+      recipeId: '',
+      checkedIngredients: [],
+      completedSteps: [],
+    });
+
+    // Reconnect and sync -> recipe resurrects from server, deletedRecipeIds must be cleared.
+    online = true;
+    await store.syncWithServer({ silent: false });
+    expect(store.recipes.map((r) => r.id)).toEqual(['resurrect-1']);
+
+    // Re-select resurrected recipe, wait for checklist load, then check items freshly.
+    store.navigateToRecipe('resurrect-1');
+    await store.loadChecklist('resurrect-1');
+    await store.toggleIngredientCheck('resurrect-1', 0);
+    await store.toggleStepComplete('resurrect-1', 1);
+    expect(store.checklist.checkedIngredients).toEqual([0]);
+    expect(store.checklist.completedSteps).toEqual([1]);
+    expect((await storage.getChecklist('resurrect-1')).checkedIngredients).toEqual([0]);
+    expect((await storage.getChecklist('resurrect-1')).completedSteps).toEqual([1]);
+
+    // Edit ingredients and steps -> both checklists must reset cleanly and recipe must update.
+    await store.updateRecipe('resurrect-1', {
+      title: '復活後に編集したレシピ',
+      ingredients: [
+        ...initial.ingredients,
+        { name: 'しょうが', amount: 1, unit: 'かけ', note: null, group: null },
+      ],
+      steps: [{ order: 1, instruction: '復活後の新しい手順', tip: null }],
+    });
+    expect(store.recipes[0].title).toBe('復活後に編集したレシピ');
+    expect((await storage.getRecipe('resurrect-1'))?.title).toBe('復活後に編集したレシピ');
+    expect(store.checklist.checkedIngredients).toEqual([]);
+    expect(store.checklist.completedSteps).toEqual([]);
+    const persistedChecklist = await storage.getChecklist('resurrect-1');
+    expect(persistedChecklist.checkedIngredients).toEqual([]);
+    expect(persistedChecklist.completedSteps).toEqual([]);
+
+    store.destroy();
+  });
+
+  it('prevents delayed syncWithServer from rolling back newer fetchSingleRecipe ready state and ignores client clock skew', async () => {
+    const storage = createStructuredCloneEnforcingStorage();
+    const enriching = makeRealRecipe({
+      id: 'sync-race-1',
+      title: '解析中レシピ',
+      status: 'enriching',
+      updated_at: '2026-12-27T12:00:00Z',
+    });
+    const readyFromDetail = makeRealRecipe({
+      id: 'sync-race-1',
+      title: '詳細GETで先に取得した完了レシピ',
+      status: 'ready',
+      updated_at: '2026-12-27T12:01:00Z',
+    });
+
+    let resolveDelayedDiff: ((res: Response) => void) | null = null;
+    let failNextMemoPatch = false;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string, init?: RequestInit) => {
+        if (input === '/api/recipes' && init?.method === 'GET') {
+          return Promise.resolve(
+            jsonResponse({ recipes: [enriching], server_time: '2026-12-27T12:00:00Z' }),
+          );
+        }
+        if (input.startsWith('/api/recipes?updated_since=') && init?.method === 'GET') {
+          return new Promise<Response>((resolve) => {
+            resolveDelayedDiff = resolve;
+          });
+        }
+        if (input === '/api/recipes/sync-race-1' && init?.method === 'GET') {
+          return Promise.resolve(jsonResponse(readyFromDetail));
+        }
+        if (input === '/api/recipes/sync-race-1' && init?.method === 'PATCH') {
+          if (failNextMemoPatch) {
+            return Promise.reject(new TypeError('transient failure'));
+          }
+          const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+          return Promise.resolve(
+            jsonResponse({ ...readyFromDetail, ...body, updated_at: '2026-12-27T12:02:00Z' }),
+          );
+        }
+        return Promise.resolve(jsonResponse({}, 404));
+      }),
+    );
+
+    const store = new RecipeStore(storage);
+    await store.init();
+
+    // 1. Even if a failed memo save leaves a future client-clock updated_at locally,
+    //    fetchSingleRecipe must compare against serverUpdatedAt and still accept readyFromDetail.
+    const isoSpy = vi
+      .spyOn(Date.prototype, 'toISOString')
+      .mockReturnValueOnce('2099-01-01T00:00:00.000Z');
+    failNextMemoPatch = true;
+    await store.saveMemo('sync-race-1', '端末時計が未来のメモ');
+    isoSpy.mockRestore();
+    failNextMemoPatch = false;
+    expect(store.recipes[0].updated_at > readyFromDetail.updated_at).toBe(true);
+
+    // 2. Start delayed differential sync that will eventually return stale enriching.
+    const delayedDiff = store.syncWithServer({ silent: true });
+    await vi.waitFor(() => {
+      expect(resolveDelayedDiff).not.toBeNull();
+    });
+
+    // 3. Navigate to detail -> fetchSingleRecipe returns readyFromDetail first (preserving unsynced memo).
+    store.navigateToRecipe('sync-race-1');
+    await vi.waitFor(() => {
+      expect(store.recipes[0].status).toBe('ready');
+    });
+    expect(store.recipes[0].title).toBe('詳細GETで先に取得した完了レシピ');
+    expect(store.recipes[0].memo).toBe('端末時計が未来のメモ');
+
+    // 4. Delayed diff sync resolves with stale enriching -> must NOT roll back ready state.
+    resolveDelayedDiff!(
+      jsonResponse({ recipes: [enriching], server_time: '2026-12-27T12:00:30Z' }),
+    );
+    await delayedDiff;
+
+    expect(store.recipes[0].status).toBe('ready');
+    expect(store.recipes[0].title).toBe('詳細GETで先に取得した完了レシピ');
+    expect(store.recipes[0].memo).toBe('端末時計が未来のメモ');
+    const stored = await storage.getRecipe('sync-race-1');
+    expect(stored?.status).toBe('ready');
+    expect(stored?.title).toBe('詳細GETで先に取得した完了レシピ');
+
+    store.destroy();
+  });
+
+  it('preserves concurrent online saveMemo and toggleFavorite and drops stale failures after delete', async () => {
+    const storage = createStructuredCloneEnforcingStorage();
+    const initial = makeRealRecipe({
+      id: 'conc-local-1',
+      title: '並行メモお気に入り',
+      memo: '旧メモ',
+      is_favorite: false,
+      updated_at: '2026-12-27T10:00:00Z',
+    });
+
+    let resolveMemoPatch: ((res: Response) => void) | null = null;
+    let rejectDeleteMemoPatch: ((err: Error) => void) | null = null;
+    let memoPatchCount = 0;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string, init?: RequestInit) => {
+        if (input === '/api/recipes' && init?.method === 'GET') {
+          return Promise.resolve(
+            jsonResponse({ recipes: [initial], server_time: '2026-12-27T12:00:00Z' }),
+          );
+        }
+        if (input === '/api/recipes/conc-local-1' && init?.method === 'PATCH') {
+          const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+          if ('memo' in body) {
+            memoPatchCount += 1;
+            if (memoPatchCount === 1) {
+              return new Promise<Response>((resolve) => {
+                resolveMemoPatch = resolve;
+              });
+            }
+            return new Promise<Response>((_resolve, reject) => {
+              rejectDeleteMemoPatch = reject;
+            });
+          }
+          if ('is_favorite' in body) {
+            // Responds with stale memo before first memo PATCH finishes.
+            return Promise.resolve(
+              jsonResponse({
+                ...initial,
+                memo: '旧メモ',
+                is_favorite: Boolean(body.is_favorite),
+                updated_at: '2026-12-27T12:01:00Z',
+              }),
+            );
+          }
+        }
+        if (input === '/api/recipes/conc-local-1' && init?.method === 'DELETE') {
+          return Promise.resolve(new Response(null, { status: 204 }));
+        }
+        return Promise.resolve(jsonResponse({}, 404));
+      }),
+    );
+
+    const store = new RecipeStore(storage);
+    await store.init();
+
+    // Start slow saveMemo, then immediately toggleFavorite which resolves first with stale memo.
+    const memoPromise = store.saveMemo('conc-local-1', '新メモ');
+    await store.toggleFavorite('conc-local-1');
+    expect(store.recipes[0].is_favorite).toBe(true);
+    expect(store.recipes[0].memo).toBe('新メモ');
+
+    await vi.waitFor(() => {
+      expect(resolveMemoPatch).not.toBeNull();
+    });
+    resolveMemoPatch!(
+      jsonResponse({
+        ...initial,
+        memo: '新メモ',
+        is_favorite: true,
+        updated_at: '2026-12-27T12:02:00Z',
+      }),
+    );
+    await memoPromise;
+    expect(store.recipes[0].memo).toBe('新メモ');
+    expect(store.recipes[0].is_favorite).toBe(true);
+
+    // Start another memo save, delete the recipe while it is in flight, then fail the memo PATCH.
+    const doomedMemo = store.saveMemo('conc-local-1', '削除後に失敗するメモ');
+    await vi.waitFor(() => {
+      expect(rejectDeleteMemoPatch).not.toBeNull();
+    });
+    await store.removeRecipe('conc-local-1');
+    rejectDeleteMemoPatch!(new TypeError('network down'));
+    await doomedMemo;
+
+    // If the recipe ever reappears from server, the stale failed memo must NOT be re-applied.
+    await store.syncWithServer({ silent: false });
+    expect(store.recipes[0].memo).toBe('旧メモ');
+
+    store.destroy();
+  });
+
+  it('clears stale inflightLocalFields when overwritten offline or when a superseding updateRecipe fails', async () => {
+    const storage = createStructuredCloneEnforcingStorage();
+    const initial = makeRealRecipe({
+      id: 'inflight-leak-1',
+      title: '初期タイトル',
+      memo: '初期メモ',
+      is_favorite: false,
+      updated_at: '2026-12-27T10:00:00Z',
+    });
+
+    let serverMemo = '初期メモ';
+    let online = true;
+    let rejectFirstMemo: ((err: Error) => void) | null = null;
+    let rejectThirdMemo: ((err: Error) => void) | null = null;
+    let failNextUpdate = false;
+    let memoCalls = 0;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string, init?: RequestInit) => {
+        if (!online) {
+          return Promise.reject(new TypeError('offline'));
+        }
+        if (input === '/api/recipes' && init?.method === 'GET') {
+          return Promise.resolve(
+            jsonResponse({
+              recipes: [{ ...initial, memo: serverMemo, updated_at: '2026-12-27T12:10:00Z' }],
+              server_time: '2026-12-27T12:10:00Z',
+            }),
+          );
+        }
+        if (input === '/api/recipes/inflight-leak-1' && init?.method === 'PATCH') {
+          const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+          if ('title' in body) {
+            if (failNextUpdate) {
+              return Promise.resolve(new Response('server error', { status: 500 }));
+            }
+            if (typeof body.memo === 'string') {
+              serverMemo = body.memo;
+            }
+            return Promise.resolve(
+              jsonResponse({
+                ...initial,
+                ...body,
+                memo: serverMemo,
+                updated_at: '2026-12-27T12:20:00Z',
+              }),
+            );
+          }
+          memoCalls += 1;
+          if (memoCalls === 1) {
+            return new Promise<Response>((_resolve, reject) => {
+              rejectFirstMemo = reject;
+            });
+          }
+          if (memoCalls === 2) {
+            return new Promise<Response>((_resolve, reject) => {
+              rejectThirdMemo = reject;
+            });
+          }
+          if (typeof body.memo === 'string') {
+            serverMemo = body.memo;
+          }
+          return Promise.resolve(
+            jsonResponse({ ...initial, memo: serverMemo, updated_at: '2026-12-27T12:30:00Z' }),
+          );
+        }
+        return Promise.resolve(jsonResponse({}, 404));
+      }),
+    );
+
+    const store = new RecipeStore(storage);
+    await store.init();
+
+    // Case A: Online saveMemo('メモ1') in flight -> transition offline -> saveMemo('メモ2') offline
+    // -> stale 'メモ1' fails -> reconnect sync must keep 'メモ2', never rolling back to 'メモ1'.
+    const firstMemo = store.saveMemo('inflight-leak-1', 'メモ1');
+    await vi.waitFor(() => {
+      expect(rejectFirstMemo).not.toBeNull();
+    });
+
+    online = false;
+    await store.syncWithServer({ silent: false });
+    expect(store.syncState).toBe('offline');
+
+    await store.saveMemo('inflight-leak-1', 'メモ2');
+    rejectFirstMemo!(new TypeError('timed out'));
+    await firstMemo;
+
+    online = true;
+    await store.syncWithServer({ silent: false });
+    expect(store.recipes[0].memo).toBe('メモ2');
+
+    // Sync 'メモ2' cleanly via updateRecipe to clear unsynced state.
+    await store.updateRecipe('inflight-leak-1', { title: '同期済タイトル' });
+    expect(serverMemo).toBe('メモ2');
+
+    // Case B: Online saveMemo('メモA') in flight -> updateRecipe({ title, memo: 'メモB' }) fails with 500
+    // -> stale 'メモA' fails -> syncWithServer before any follow-up saveMemo must preserve 'メモA'
+    //    (not leaked 'メモB' and not rolled back to server 'メモ2').
+    const inflightA = store.saveMemo('inflight-leak-1', 'メモA');
+    await vi.waitFor(() => {
+      expect(rejectThirdMemo).not.toBeNull();
+    });
+
+    failNextUpdate = true;
+    await expect(
+      store.updateRecipe('inflight-leak-1', { title: '失敗する編集', memo: 'メモB' }),
+    ).rejects.toThrow();
+    failNextUpdate = false;
+
+    rejectThirdMemo!(new TypeError('late fail'));
+    await inflightA;
+
+    await store.syncWithServer({ silent: false });
+    expect(store.recipes[0].memo).toBe('メモA');
+
+    // Now an online saveMemo('メモC') succeeds and clears unsynced state.
+    await store.saveMemo('inflight-leak-1', 'メモC');
+    await store.syncWithServer({ silent: false });
+    expect(store.recipes[0].memo).toBe('メモC');
+
+    // Case C: Standalone updateRecipe failure with no prior inflight memo must not leak 'メモX'.
+    failNextUpdate = true;
+    await expect(
+      store.updateRecipe('inflight-leak-1', { title: '失敗する編集2', memo: 'メモX' }),
+    ).rejects.toThrow();
+    failNextUpdate = false;
+
+    await store.syncWithServer({ silent: false });
+    expect(store.recipes[0].memo).toBe('メモC');
+
+    store.destroy();
+  });
 });

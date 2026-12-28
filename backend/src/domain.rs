@@ -283,6 +283,16 @@ fn has_valid_image_magic(normalized_prefix: &str, bytes: &[u8]) -> bool {
 }
 
 impl RecipePatch {
+    pub fn touches_extracted_fields(&self) -> bool {
+        self.title.is_some()
+            || self.summary.is_some()
+            || self.servings.is_some()
+            || self.cook_time_minutes.is_some()
+            || self.tags.is_some()
+            || self.ingredients.is_some()
+            || self.steps.is_some()
+    }
+
     pub fn validate(&self) -> Result<(), ValidationError> {
         if let Some(title) = &self.title {
             if title.trim().is_empty() {
