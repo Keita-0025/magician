@@ -13,9 +13,11 @@ use crate::gemini::{
     AiError, MediaEnrichmentRequest, MediaFetcher, RecipeAiClient, TemporaryMedia,
     TextExtractionRequest,
 };
-use crate::instagram::InstagramMessenger;
+use crate::instagram::{is_instagram_https_permalink, InstagramMessenger};
 use crate::repository::RecipeRepository;
-use crate::thumbnail::ThumbnailExtractor;
+use crate::thumbnail::{
+    encode_safe_image_data_url, NoopOgImageFetcher, OgImageFetcher, ThumbnailExtractor,
+};
 
 #[derive(Debug, Error)]
 pub enum DispatchError {
@@ -50,11 +52,14 @@ struct Stage2Output {
 /// Stage 1 extracts a fast draft from text/caption (`processing` -> `enriching` or `ready`).
 /// Stage 2 fetches temporary media in memory only, enriches via multimodal Gemini, extracts a
 /// best-effort single-frame JPEG cover thumbnail, and drops raw media bytes immediately.
+/// When no Stage 2 thumbnail is obtained and `source_url` is an Instagram permalink, falls back
+/// best-effort to fetching the post's `og:image` cover photo.
 pub struct RecipePipeline {
     repo: Arc<dyn RecipeRepository>,
     ai: Arc<dyn RecipeAiClient>,
     media_fetcher: Arc<dyn MediaFetcher>,
     thumbnail_extractor: Arc<dyn ThumbnailExtractor>,
+    og_image_fetcher: Arc<dyn OgImageFetcher>,
     messenger: Arc<dyn InstagramMessenger>,
     app_base_url: String,
 }
@@ -73,9 +78,15 @@ impl RecipePipeline {
             ai,
             media_fetcher,
             thumbnail_extractor,
+            og_image_fetcher: Arc::new(NoopOgImageFetcher),
             messenger,
             app_base_url: app_base_url.trim_end_matches('/').to_string(),
         }
+    }
+
+    pub fn with_og_image_fetcher(mut self, og_image_fetcher: Arc<dyn OgImageFetcher>) -> Self {
+        self.og_image_fetcher = og_image_fetcher;
+        self
     }
 
     pub async fn execute(&self, mut job: PipelineJob) {
@@ -116,13 +127,19 @@ impl RecipePipeline {
                     } else {
                         RecipeStatus::Ready
                     };
+                    let stage1_cover = if has_media {
+                        None
+                    } else {
+                        self.resolve_og_cover_image(job.recipe_id, source_url.as_deref())
+                            .await
+                    };
                     match self
                         .repo
                         .update_extraction(
                             &job.owner_id,
                             job.recipe_id,
                             extracted.clone(),
-                            None,
+                            stage1_cover,
                             next_status,
                         )
                         .await
@@ -206,7 +223,7 @@ impl RecipePipeline {
                     inline_media,
                     media_url.as_deref(),
                     caption,
-                    source_url,
+                    source_url.clone(),
                     source_author,
                     stage1_draft.clone(),
                 )
@@ -215,17 +232,25 @@ impl RecipePipeline {
             match stage2_result {
                 Ok(stage2) => {
                     let title = stage2.extracted.title.clone();
-                    let safe_cover = stage2.cover_image.and_then(|raw| match validate_cover_image(&raw) {
-                        Ok(valid) => Some(valid),
-                        Err(err) => {
-                            warn!(
-                                recipe_id = %job.recipe_id,
-                                error = %err,
-                                "discarding invalid auto-extracted cover thumbnail before persistence"
-                            );
-                            None
-                        }
-                    });
+                    let mut safe_cover =
+                        stage2
+                            .cover_image
+                            .and_then(|raw| match validate_cover_image(&raw) {
+                                Ok(valid) => Some(valid),
+                                Err(err) => {
+                                    warn!(
+                                        recipe_id = %job.recipe_id,
+                                        error = %err,
+                                        "discarding invalid auto-extracted cover thumbnail before persistence"
+                                    );
+                                    None
+                                }
+                            });
+                    if safe_cover.is_none() {
+                        safe_cover = self
+                            .resolve_og_cover_image(job.recipe_id, source_url.as_deref())
+                            .await;
+                    }
                     match self
                         .repo
                         .update_extraction(
@@ -267,11 +292,25 @@ impl RecipePipeline {
                             error = %err,
                             "Stage 2 enrichment failed; preserving Stage 1 draft as ready"
                         );
-                        match self
-                            .repo
-                            .mark_status(&job.owner_id, job.recipe_id, RecipeStatus::Ready)
-                            .await
-                        {
+                        let og_cover = self
+                            .resolve_og_cover_image(job.recipe_id, source_url.as_deref())
+                            .await;
+                        let persist_result = if og_cover.is_some() {
+                            self.repo
+                                .update_extraction(
+                                    &job.owner_id,
+                                    job.recipe_id,
+                                    draft.clone(),
+                                    og_cover,
+                                    RecipeStatus::Ready,
+                                )
+                                .await
+                        } else {
+                            self.repo
+                                .mark_status(&job.owner_id, job.recipe_id, RecipeStatus::Ready)
+                                .await
+                        };
+                        match persist_result {
                             Ok(Some(_)) => {}
                             Ok(None) => {
                                 info!(
@@ -374,6 +413,60 @@ impl RecipePipeline {
         };
         drop(request);
         result
+    }
+
+    async fn resolve_og_cover_image(
+        &self,
+        recipe_id: Uuid,
+        source_url: Option<&str>,
+    ) -> Option<String> {
+        let url = source_url?;
+        if !is_instagram_https_permalink(url) {
+            return None;
+        }
+
+        let media = match self.og_image_fetcher.fetch_og_image(url).await {
+            Ok(Some(media)) => media,
+            Ok(None) => return None,
+            Err(err) => {
+                warn!(
+                    recipe_id = %recipe_id,
+                    error = %err,
+                    "best-effort Instagram og:image fetch failed"
+                );
+                return None;
+            }
+        };
+
+        if let Some(raw_cover) = self
+            .thumbnail_extractor
+            .extract_cover_image(&media, None)
+            .await
+        {
+            match validate_cover_image(&raw_cover) {
+                Ok(valid) => return Some(valid),
+                Err(err) => {
+                    warn!(
+                        recipe_id = %recipe_id,
+                        error = %err,
+                        "discarding invalid og:image thumbnail from extractor"
+                    );
+                }
+            }
+        }
+
+        match encode_safe_image_data_url(&media.bytes) {
+            Some(valid) => Some(valid),
+            None => {
+                warn!(
+                    recipe_id = %recipe_id,
+                    byte_len = media.bytes.len(),
+                    mime_type = %media.mime_type,
+                    "og:image fallback encoding failed validation or exceeded size limit"
+                );
+                None
+            }
+        }
     }
 
     async fn fail_recipe(&self, owner_id: &str, recipe_id: Uuid, error_message: String) {
