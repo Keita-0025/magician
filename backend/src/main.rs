@@ -17,6 +17,9 @@ use magician_backend::pipeline::{InProcessDispatcher, RecipePipeline};
 use magician_backend::repository::{
     InMemoryRecipeRepository, PgRecipeRepository, RecipeRepository,
 };
+use magician_backend::thumbnail::{
+    FfmpegThumbnailExtractor, NoopThumbnailExtractor, ThumbnailExtractor,
+};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -60,6 +63,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let media_fetcher = Arc::new(HttpMediaFetcher::new(config.media_max_bytes)?);
 
+    let thumbnail_extractor: Arc<dyn ThumbnailExtractor> = if config.auto_cover_thumbnail {
+        Arc::new(FfmpegThumbnailExtractor::default())
+    } else {
+        info!("AUTO_COVER_THUMBNAIL is disabled; skipping automatic cover thumbnail extraction");
+        Arc::new(NoopThumbnailExtractor)
+    };
+
     let messenger: Arc<dyn InstagramMessenger> = match config.instagram_access_token.clone() {
         Some(token) => Arc::new(MetaInstagramMessenger::new(
             api_http,
@@ -73,6 +83,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::clone(&repo),
         ai,
         media_fetcher,
+        thumbnail_extractor,
         messenger,
         config.app_base_url.clone(),
     ));

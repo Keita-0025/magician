@@ -16,7 +16,7 @@ Instagram DM で投稿・リールを共有するだけで、AI（Gemini API）�
 ### 設計の要点
 
 - **二段 AI レシピ化パイプライン**: キャプション／テキストがある場合は即座に Gemini Flash で仮レシピを生成・保存（`enriching` / `ready`）し、動画／画像メディアがある場合はバックグラウンドで詳細補完して `ready` に更新します。
-- **Meta 規約・著作権配慮**: Webhook 経由の一時 CDN 動画・画像はメモリ上で解析後ただちに破棄し、サーバーや DB に永久保存しません。キャプションの丸コピーを行わず調理手順として再構成し、出典情報（`source_url` / `source_author`）と AI 再現フラグ（`is_generated_recipe`）を保持します。
+- **Meta 規約・著作権配慮**: Webhook 経由の一時 CDN 動画・画像はメモリ上で解析後ただちに破棄し、元メディア自体はサーバーや DB に永久保存しません（`AUTO_COVER_THUMBNAIL=true` 既定時は完成カットの軽量 JPEG サムネイル1フレームのみを `cover_image` へ自動抽出し、`false` で無効化できます）。キャプションの丸コピーを行わず調理手順として再構成し、出典情報（`source_url` / `source_author`）と AI 再現フラグ（`is_generated_recipe`）を保持します。
 - **体感 0ms モバイル調理 UI**: IndexedDB にレシピ一覧・買い物チェック・調理ステップ完了状態を保存して即時描画し、裏で `updated_since` 差分同期を実行します。人数切替（0.5人前刻み）や検索・タグ絞り込みはクライアント側で即座に反映され、Screen Wake Lock API で調理中の画面消灯も防止できます。
 - **マルチユーザー前提のデータ分離**: 全レシピに `owner_id` カラムを持ち、`X-Owner-Id` ヘッダ（未指定時は `DEFAULT_OWNER_ID`）でクエリを分離しています。
 

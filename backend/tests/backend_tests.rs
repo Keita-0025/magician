@@ -26,8 +26,9 @@ use magician_backend::domain::{
     ExtractedRecipe, Ingredient, Recipe, RecipeFilter, RecipePatch, RecipeStatus, RecipeStep,
 };
 use magician_backend::gemini::{
-    is_blocked_ip, parse_and_validate_gemini_response, validate_media_url, AiError, GeminiClient,
-    MediaEnrichmentRequest, MediaFetcher, RecipeAiClient, TemporaryMedia, TextExtractionRequest,
+    is_blocked_ip, parse_and_validate_gemini_response, sanitize_cover_timestamp_seconds,
+    validate_media_url, AiError, GeminiClient, MediaEnrichmentRequest, MediaFetcher,
+    RecipeAiClient, TemporaryMedia, TextExtractionRequest,
 };
 use magician_backend::instagram::{
     parse_webhook_payload, verify_signature, verify_webhook_token, InstagramMessenger, MediaKind,
@@ -38,6 +39,9 @@ use magician_backend::pipeline::{
 };
 use magician_backend::rate_limit::{extract_client_ip, SlidingWindowLimiter};
 use magician_backend::repository::{InMemoryRecipeRepository, RecipeRepository, RepoError};
+use magician_backend::thumbnail::{
+    build_seek_candidates, FfmpegThumbnailExtractor, NoopThumbnailExtractor, ThumbnailExtractor,
+};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -268,11 +272,12 @@ impl RecipeRepository for StatusTrackingRepo {
         owner_id: &str,
         id: Uuid,
         extracted: ExtractedRecipe,
+        cover_image: Option<String>,
         status: RecipeStatus,
     ) -> Result<Option<Recipe>, RepoError> {
         self.transitions.lock().unwrap().push(status);
         self.inner
-            .update_extraction(owner_id, id, extracted, status)
+            .update_extraction(owner_id, id, extracted, cover_image, status)
             .await
     }
 
@@ -346,6 +351,7 @@ fn sample_extracted(title: &str, generated: bool) -> ExtractedRecipe {
             },
         ],
         is_generated_recipe: generated,
+        cover_timestamp_seconds: None,
     }
 }
 
@@ -1177,6 +1183,7 @@ async fn pipeline_two_stage_enrichment_and_dm_reply() {
         repo.clone(),
         ai.clone(),
         fetcher.clone(),
+        Arc::new(NoopThumbnailExtractor),
         messenger.clone(),
         "https://magician.example.com".to_string(),
     ));
@@ -1280,6 +1287,7 @@ async fn pipeline_stage2_failure_preserves_stage1_draft() {
         repo.clone(),
         ai,
         fetcher,
+        Arc::new(NoopThumbnailExtractor),
         messenger.clone(),
         "https://magician.example.com".to_string(),
     );
@@ -1327,6 +1335,7 @@ async fn pipeline_marks_failed_when_no_stage_succeeds() {
         repo.clone(),
         ai,
         fetcher,
+        Arc::new(NoopThumbnailExtractor),
         messenger.clone(),
         "https://magician.example.com".to_string(),
     );
@@ -1379,6 +1388,7 @@ async fn pipeline_text_only_and_stage1_fail_stage2_recover() {
         repo.clone(),
         ai,
         fetcher.clone(),
+        Arc::new(NoopThumbnailExtractor),
         messenger,
         "https://magician.example.com".to_string(),
     );
@@ -1423,6 +1433,7 @@ async fn pipeline_text_only_and_stage1_fail_stage2_recover() {
         repo2.clone(),
         ai2.clone(),
         fetcher2.clone(),
+        Arc::new(NoopThumbnailExtractor),
         messenger2,
         "https://magician.example.com".to_string(),
     );
@@ -1662,6 +1673,7 @@ async fn dispatcher_drain_waits_for_in_flight_jobs_and_reports_timeout() {
         repo.clone(),
         ai,
         fetcher,
+        Arc::new(NoopThumbnailExtractor),
         messenger,
         "https://magician.example.com".to_string(),
     ));
@@ -2021,6 +2033,7 @@ async fn pipeline_aborts_stage2_and_dm_reply_when_recipe_deleted_before_stage1_c
         repo.clone(),
         ai.clone(),
         fetcher.clone(),
+        Arc::new(NoopThumbnailExtractor),
         messenger.clone(),
         "https://magician.example.com".to_string(),
     ));
@@ -2347,7 +2360,11 @@ async fn postgres_repository_roundtrip_if_configured() {
     let reloaded_r1 = pg_repo.get(&owner_a, r1.id).await.unwrap().unwrap();
     assert_eq!(reloaded_r1.cover_image, None);
 
-    // Setting cover_image on r2 and running update_extraction preserves cover_image in Postgres.
+    // Setting cover_image on r2 and running update_extraction with a new candidate preserves existing cover_image in Postgres (COALESCE).
+    let auto_cover_jpeg = format!(
+        "data:image/jpeg;base64,{}",
+        BASE64_STANDARD.encode(b"\xff\xd8\xff\xe0auto-thumb-jpeg")
+    );
     pg_repo
         .patch(
             &owner_a,
@@ -2365,6 +2382,7 @@ async fn postgres_repository_roundtrip_if_configured() {
             &owner_a,
             r2.id,
             sample_extracted("PGガーリック炒飯・抽出済", false),
+            Some(auto_cover_jpeg.clone()),
             RecipeStatus::Ready,
         )
         .await
@@ -2373,6 +2391,23 @@ async fn postgres_repository_roundtrip_if_configured() {
     assert_eq!(
         extracted_r2.cover_image.as_deref(),
         Some(sample_jpeg_data_url.as_str())
+    );
+
+    // When cover_image is NULL (r1 was cleared above), update_extraction persists the auto-extracted thumbnail.
+    let extracted_r1 = pg_repo
+        .update_extraction(
+            &owner_a,
+            r1.id,
+            sample_extracted("PGラーメン・自動サムネ付", false),
+            Some(auto_cover_jpeg.clone()),
+            RecipeStatus::Ready,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        extracted_r1.cover_image.as_deref(),
+        Some(auto_cover_jpeg.as_str())
     );
 
     // While processing or enriching, Postgres rejects extracted-field PATCH with Conflict
@@ -2533,6 +2568,7 @@ async fn cover_image_validation_patch_and_ingest_lifecycle() {
             "alice",
             recipe_id,
             sample_extracted("サクサク唐揚げ", false),
+            None,
             RecipeStatus::Ready,
         )
         .await
@@ -2719,7 +2755,8 @@ async fn instagram_webhook_never_persists_cover_image() {
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].cover_image, None);
 
-    // Run the full Stage 1 + Stage 2 pipeline on the queued webhook job and verify cover_image remains None.
+    // Webhook ingestion never persists raw Meta CDN URLs into cover_image,
+    // and when auto-thumbnail extraction is disabled (NoopThumbnailExtractor), cover_image remains None.
     let job = dispatcher.jobs.lock().unwrap().pop().unwrap();
     let ai = Arc::new(MockAiClient::new(
         Some(Ok(sample_extracted("仮パスタ", false))),
@@ -2734,6 +2771,7 @@ async fn instagram_webhook_never_persists_cover_image() {
         repo.clone(),
         ai,
         fetcher,
+        Arc::new(NoopThumbnailExtractor),
         messenger,
         "https://magician.example.com".to_string(),
     );
@@ -3482,6 +3520,7 @@ async fn gemini_upstream_errors_are_sanitized_before_persisting_to_recipe() {
         repo.clone(),
         gemini,
         Arc::new(MockMediaFetcher::err("unused")),
+        Arc::new(NoopThumbnailExtractor),
         Arc::new(RecordingMessenger::default()),
         "https://magician.example.com".to_string(),
     );
@@ -3524,6 +3563,7 @@ async fn gemini_upstream_errors_are_sanitized_before_persisting_to_recipe() {
             repo.clone(),
             ai,
             Arc::new(MockMediaFetcher::err("unused")),
+            Arc::new(NoopThumbnailExtractor),
             Arc::new(RecordingMessenger::default()),
             "https://magician.example.com".to_string(),
         );
@@ -3554,4 +3594,817 @@ async fn gemini_upstream_errors_are_sanitized_before_persisting_to_recipe() {
             "kind={kind} leaked '{forbidden_fragment}' in '{stored_msg}'"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Auto cover thumbnail extraction tests
+// ---------------------------------------------------------------------------
+
+struct MockThumbnailExtractor {
+    result: Mutex<Option<String>>,
+    seen_hints: Mutex<Vec<Option<f64>>>,
+    seen_mimes: Mutex<Vec<String>>,
+}
+
+impl MockThumbnailExtractor {
+    fn returning(value: Option<String>) -> Self {
+        Self {
+            result: Mutex::new(value),
+            seen_hints: Mutex::new(Vec::new()),
+            seen_mimes: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl ThumbnailExtractor for MockThumbnailExtractor {
+    async fn extract_cover_image(
+        &self,
+        media: &TemporaryMedia,
+        hint_seconds: Option<f64>,
+    ) -> Option<String> {
+        self.seen_hints.lock().unwrap().push(hint_seconds);
+        self.seen_mimes
+            .lock()
+            .unwrap()
+            .push(media.mime_type.clone());
+        self.result.lock().unwrap().clone()
+    }
+}
+
+#[test]
+fn cover_timestamp_seconds_parsing_sanitization_and_seek_candidates() {
+    // Direct numeric sanitization boundary cases.
+    assert_eq!(sanitize_cover_timestamp_seconds(None), None);
+    assert_eq!(sanitize_cover_timestamp_seconds(Some(0.0)), Some(0.0));
+    assert_eq!(sanitize_cover_timestamp_seconds(Some(-0.0)), Some(0.0));
+    assert_eq!(sanitize_cover_timestamp_seconds(Some(12.5)), Some(12.5));
+    assert_eq!(sanitize_cover_timestamp_seconds(Some(600.0)), Some(600.0));
+    assert_eq!(sanitize_cover_timestamp_seconds(Some(-0.01)), None);
+    assert_eq!(sanitize_cover_timestamp_seconds(Some(-10.0)), None);
+    assert_eq!(sanitize_cover_timestamp_seconds(Some(600.01)), None);
+    assert_eq!(sanitize_cover_timestamp_seconds(Some(f64::NAN)), None);
+    assert_eq!(sanitize_cover_timestamp_seconds(Some(f64::INFINITY)), None);
+    assert_eq!(
+        sanitize_cover_timestamp_seconds(Some(f64::NEG_INFINITY)),
+        None
+    );
+
+    // JSON response parsing handles valid numbers, null, missing field, out-of-range, and unexpected types.
+    let make_json = |extra_field: &str| {
+        format!(
+            r#"{{
+                "title": "極上オムライス",
+                "summary": "ふわとろ卵のオムライス",
+                "servings": 2,
+                "cook_time_minutes": 15,
+                "tags": ["洋食"],
+                "ingredients": [{{"name": "卵", "amount": 3, "unit": "個"}}],
+                "steps": [{{"order": 1, "instruction": "卵を焼く"}}],
+                "is_generated_recipe": false{extra_field}
+            }}"#
+        )
+    };
+
+    let valid =
+        parse_and_validate_gemini_response(&make_json(r#", "cover_timestamp_seconds": 12.5"#))
+            .expect("valid timestamp must parse");
+    assert_eq!(valid.cover_timestamp_seconds, Some(12.5));
+
+    let zero = parse_and_validate_gemini_response(&make_json(r#", "cover_timestamp_seconds": 0"#))
+        .expect("zero timestamp must parse");
+    assert_eq!(zero.cover_timestamp_seconds, Some(0.0));
+
+    let null_ts =
+        parse_and_validate_gemini_response(&make_json(r#", "cover_timestamp_seconds": null"#))
+            .expect("null timestamp must parse");
+    assert_eq!(null_ts.cover_timestamp_seconds, None);
+
+    let missing_ts = parse_and_validate_gemini_response(&make_json(""))
+        .expect("missing cover_timestamp_seconds must preserve backward compatibility");
+    assert_eq!(missing_ts.cover_timestamp_seconds, None);
+
+    for bad_field in [
+        r#", "cover_timestamp_seconds": -3.5"#,
+        r#", "cover_timestamp_seconds": 601.0"#,
+        r#", "cover_timestamp_seconds": "12.5""#,
+        r#", "cover_timestamp_seconds": true"#,
+    ] {
+        let parsed = parse_and_validate_gemini_response(&make_json(bad_field))
+            .expect("invalid cover_timestamp_seconds must not break recipe JSON parsing");
+        assert_eq!(parsed.title, "極上オムライス");
+        assert_eq!(
+            parsed.cover_timestamp_seconds, None,
+            "expected None for {bad_field}"
+        );
+    }
+
+    // Seek candidates priority and deduplication.
+    assert_eq!(build_seek_candidates(Some(12.5)), vec![12.5, 1.0, 0.0]);
+    assert_eq!(build_seek_candidates(Some(1.0)), vec![1.0, 0.0]);
+    assert_eq!(build_seek_candidates(Some(0.0)), vec![0.0, 1.0]);
+    assert_eq!(build_seek_candidates(None), vec![1.0, 0.0]);
+    assert_eq!(build_seek_candidates(Some(-5.0)), vec![1.0, 0.0]);
+    assert_eq!(build_seek_candidates(Some(f64::NAN)), vec![1.0, 0.0]);
+}
+
+#[test]
+fn config_auto_cover_thumbnail_flag_parsing() {
+    let default_cfg = AppConfig::from_lookup(|_| Err(std::env::VarError::NotPresent));
+    assert!(default_cfg.auto_cover_thumbnail);
+
+    for falsy in ["false", "FALSE", "0", "no", "off", "  false  "] {
+        let cfg = AppConfig::from_lookup(|k| {
+            if k == "AUTO_COVER_THUMBNAIL" {
+                Ok(falsy.to_string())
+            } else {
+                Err(std::env::VarError::NotPresent)
+            }
+        });
+        assert!(!cfg.auto_cover_thumbnail, "expected false for '{falsy}'");
+    }
+
+    for truthy in ["true", "TRUE", "1", "yes", "on", "invalid-fallback"] {
+        let cfg = AppConfig::from_lookup(|k| {
+            if k == "AUTO_COVER_THUMBNAIL" {
+                Ok(truthy.to_string())
+            } else {
+                Err(std::env::VarError::NotPresent)
+            }
+        });
+        assert!(cfg.auto_cover_thumbnail, "expected true for '{truthy}'");
+    }
+}
+
+#[tokio::test]
+async fn pipeline_stage2_auto_thumbnail_save_preserve_existing_and_best_effort_failure() {
+    let auto_jpeg = format!(
+        "data:image/jpeg;base64,{}",
+        BASE64_STANDARD.encode(b"\xff\xd8\xff\xe0auto-extracted-frame")
+    );
+    let user_jpeg = format!(
+        "data:image/jpeg;base64,{}",
+        BASE64_STANDARD.encode(b"\xff\xd8\xff\xe0user-uploaded-cover")
+    );
+
+    // 1. Stage 2 succeeds -> hint_seconds forwarded to ThumbnailExtractor & cover_image persisted.
+    let repo = Arc::new(InMemoryRecipeRepository::new());
+    let mut stage2_recipe = sample_extracted("動画から抽出した鶏チャーシュー", false);
+    stage2_recipe.cover_timestamp_seconds = Some(14.25);
+    let ai = Arc::new(MockAiClient::new(
+        Some(Ok(sample_extracted("仮タイトル", false))),
+        Some(Ok(stage2_recipe)),
+    ));
+    let fetcher = Arc::new(MockMediaFetcher::ok(vec![0, 0, 0, 24], "video/mp4"));
+    let extractor = Arc::new(MockThumbnailExtractor::returning(Some(auto_jpeg.clone())));
+    let messenger = Arc::new(RecordingMessenger::default());
+
+    let pipeline = RecipePipeline::new(
+        repo.clone(),
+        ai,
+        fetcher,
+        extractor.clone(),
+        messenger,
+        "https://magician.example.com".to_string(),
+    );
+
+    let created = repo
+        .create(Recipe::new_processing("default", "解析中", None, None))
+        .await
+        .unwrap();
+    pipeline
+        .execute(PipelineJob {
+            recipe_id: created.id,
+            owner_id: "default".to_string(),
+            caption: Some("絶品鶏チャーシュー".to_string()),
+            source_url: Some("https://www.instagram.com/reel/THUMB1/".to_string()),
+            source_author: Some("cook_user".to_string()),
+            media_url: Some("https://scontent.cdninstagram.com/v/reel.mp4".to_string()),
+            inline_media: None,
+            reply_to_instagram_sender: None,
+        })
+        .await;
+
+    let saved = repo.get("default", created.id).await.unwrap().unwrap();
+    assert_eq!(saved.status, RecipeStatus::Ready);
+    assert_eq!(saved.title, "動画から抽出した鶏チャーシュー");
+    assert_eq!(saved.cover_image.as_deref(), Some(auto_jpeg.as_str()));
+    assert_eq!(*extractor.seen_hints.lock().unwrap(), vec![Some(14.25)]);
+    assert_eq!(
+        *extractor.seen_mimes.lock().unwrap(),
+        vec!["video/mp4".to_string()]
+    );
+
+    // 2. Existing user-specified cover_image must NOT be overwritten by Stage 2 auto thumbnail.
+    let preset_recipe = repo
+        .create(
+            Recipe::new_processing("default", "手動写真付き", None, None)
+                .with_cover_image(Some(user_jpeg.clone())),
+        )
+        .await
+        .unwrap();
+    let ai_preset = Arc::new(MockAiClient::new(
+        None,
+        Some(Ok(sample_extracted("手動写真付き・解析済", false))),
+    ));
+    let pipeline_preset = RecipePipeline::new(
+        repo.clone(),
+        ai_preset,
+        Arc::new(MockMediaFetcher::ok(vec![1, 2, 3], "image/jpeg")),
+        Arc::new(MockThumbnailExtractor::returning(Some(auto_jpeg.clone()))),
+        Arc::new(RecordingMessenger::default()),
+        "https://magician.example.com".to_string(),
+    );
+    pipeline_preset
+        .execute(PipelineJob {
+            recipe_id: preset_recipe.id,
+            owner_id: "default".to_string(),
+            caption: None,
+            source_url: None,
+            source_author: None,
+            media_url: Some("https://scontent.cdninstagram.com/v/pic.jpg".to_string()),
+            inline_media: None,
+            reply_to_instagram_sender: None,
+        })
+        .await;
+
+    let preserved = repo
+        .get("default", preset_recipe.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(preserved.status, RecipeStatus::Ready);
+    assert_eq!(preserved.cover_image.as_deref(), Some(user_jpeg.as_str()));
+
+    // 3. Thumbnail extraction failure (None or invalid output) must still save recipe as Ready.
+    for broken_output in [None, Some("javascript:alert(1)".to_string())] {
+        let rec = repo
+            .create(Recipe::new_processing("default", "失敗許容", None, None))
+            .await
+            .unwrap();
+        let p = RecipePipeline::new(
+            repo.clone(),
+            Arc::new(MockAiClient::new(
+                None,
+                Some(Ok(sample_extracted("サムネ失敗でも保存OK", false))),
+            )),
+            Arc::new(MockMediaFetcher::ok(vec![9, 9, 9], "video/mp4")),
+            Arc::new(MockThumbnailExtractor::returning(broken_output)),
+            Arc::new(RecordingMessenger::default()),
+            "https://magician.example.com".to_string(),
+        );
+        p.execute(PipelineJob {
+            recipe_id: rec.id,
+            owner_id: "default".to_string(),
+            caption: None,
+            source_url: None,
+            source_author: None,
+            media_url: Some("https://scontent.cdninstagram.com/v/broken.mp4".to_string()),
+            inline_media: None,
+            reply_to_instagram_sender: None,
+        })
+        .await;
+
+        let saved_rec = repo.get("default", rec.id).await.unwrap().unwrap();
+        assert_eq!(saved_rec.status, RecipeStatus::Ready);
+        assert_eq!(saved_rec.title, "サムネ失敗でも保存OK");
+        assert_eq!(saved_rec.cover_image, None);
+    }
+}
+
+#[tokio::test]
+async fn ffmpeg_thumbnail_extractor_real_video_image_fallback_and_raii_cleanup() {
+    let probe_status = std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    if !matches!(probe_status, Ok(status) if status.success()) {
+        eprintln!("skipping ffmpeg_thumbnail_extractor_real_video_image_fallback_and_raii_cleanup: ffmpeg not installed");
+        return;
+    }
+
+    let test_dir = std::env::temp_dir().join(format!("magician-thumb-test-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&test_dir).expect("create test temp dir");
+    struct DirCleanup(std::path::PathBuf);
+    impl Drop for DirCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _dir_cleanup = DirCleanup(test_dir.clone());
+
+    let extract_tmp_dir = test_dir.join("work");
+    std::fs::create_dir_all(&extract_tmp_dir).expect("create extractor work dir");
+
+    let count_work_files = || -> usize {
+        std::fs::read_dir(&extract_tmp_dir)
+            .expect("read extractor work dir")
+            .count()
+    };
+
+    // Generate a 2-second 9:16 portrait MP4 video (540x960) via ffmpeg.
+    let video_path = test_dir.join("sample_reel.mp4");
+    let video_gen = std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=540x960:rate=10:duration=2",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v",
+            "mpeg4",
+        ])
+        .arg(&video_path)
+        .status()
+        .expect("run ffmpeg to generate sample video");
+    assert!(video_gen.success(), "sample mp4 generation must succeed");
+    let video_bytes = std::fs::read(&video_path).expect("read sample video");
+
+    // Generate an oversized RGBA PNG image (1200x1600) to verify resize + pixel format conversion.
+    let png_path = test_dir.join("sample_dish.png");
+    let png_gen = std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1200x1600:rate=1:duration=1",
+            "-frames:v",
+            "1",
+            "-pix_fmt",
+            "rgba",
+        ])
+        .arg(&png_path)
+        .status()
+        .expect("run ffmpeg to generate sample png");
+    assert!(png_gen.success(), "sample png generation must succeed");
+    let png_bytes = std::fs::read(&png_path).expect("read sample png");
+
+    let extractor = FfmpegThumbnailExtractor::new().with_temp_dir(extract_tmp_dir.clone());
+
+    // 1. Video extraction at an in-range timestamp hint.
+    let video_media = TemporaryMedia {
+        bytes: video_bytes,
+        mime_type: "video/mp4".to_string(),
+    };
+    let thumb_at_hint = extractor
+        .extract_cover_image(&video_media, Some(1.2))
+        .await
+        .expect("video thumbnail should be extracted at valid hint");
+    assert!(thumb_at_hint.starts_with("data:image/jpeg;base64,"));
+    assert!(magician_backend::domain::validate_cover_image(&thumb_at_hint).is_ok());
+    assert_eq!(
+        count_work_files(),
+        0,
+        "temp video file must be cleaned up by RAII"
+    );
+
+    // 2. Video extraction when hint exceeds duration (e.g. 99s on a 2s clip) -> fallback succeeds.
+    let thumb_fallback = extractor
+        .extract_cover_image(&video_media, Some(99.0))
+        .await
+        .expect("video thumbnail should fall back to 1.0s/0.0s when hint exceeds duration");
+    assert!(thumb_fallback.starts_with("data:image/jpeg;base64,"));
+    assert!(magician_backend::domain::validate_cover_image(&thumb_fallback).is_ok());
+    assert_eq!(
+        count_work_files(),
+        0,
+        "temp video file must be cleaned up after fallback"
+    );
+
+    // 3. Image extraction from RGBA PNG -> valid resized JPEG data URL.
+    let png_media = TemporaryMedia {
+        bytes: png_bytes,
+        mime_type: "image/png".to_string(),
+    };
+    let image_thumb = extractor
+        .extract_cover_image(&png_media, None)
+        .await
+        .expect("PNG image thumbnail should be extracted as JPEG");
+    assert!(image_thumb.starts_with("data:image/jpeg;base64,"));
+    assert!(magician_backend::domain::validate_cover_image(&image_thumb).is_ok());
+    assert_eq!(
+        count_work_files(),
+        0,
+        "temp image file must be cleaned up by RAII"
+    );
+
+    // 4. Corrupted media returns None gracefully and removes temporary file.
+    let corrupt_media = TemporaryMedia {
+        bytes: b"not-a-valid-mp4-stream".to_vec(),
+        mime_type: "video/mp4".to_string(),
+    };
+    assert_eq!(
+        extractor
+            .extract_cover_image(&corrupt_media, Some(1.0))
+            .await,
+        None
+    );
+    assert_eq!(
+        count_work_files(),
+        0,
+        "temp file must be cleaned up even on ffmpeg failure"
+    );
+
+    // 5. Missing ffmpeg binary returns None gracefully and removes temporary file.
+    let missing_bin_extractor = FfmpegThumbnailExtractor::with_binary_and_timeout(
+        "nonexistent-ffmpeg-binary-xyz",
+        Duration::from_secs(2),
+    )
+    .with_temp_dir(extract_tmp_dir.clone());
+    assert_eq!(
+        missing_bin_extractor
+            .extract_cover_image(&video_media, Some(0.5))
+            .await,
+        None
+    );
+    assert_eq!(
+        count_work_files(),
+        0,
+        "temp file must be cleaned up when ffmpeg spawn fails"
+    );
+
+    // 6. Sub-second short clip (0.4s) with out-of-range hint (99.0s) falls back past 1.0s to 0.0s.
+    let short_video_path = test_dir.join("short_reel.mp4");
+    let short_gen = std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=360x640:rate=10:duration=0.4",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v",
+            "mpeg4",
+        ])
+        .arg(&short_video_path)
+        .status()
+        .expect("run ffmpeg to generate 0.4s clip");
+    assert!(short_gen.success());
+    let short_media = TemporaryMedia {
+        bytes: std::fs::read(&short_video_path).expect("read short clip"),
+        mime_type: "video/mp4".to_string(),
+    };
+    let short_thumb = extractor
+        .extract_cover_image(&short_media, Some(99.0))
+        .await
+        .expect("sub-second video must succeed via 0.0s final fallback");
+    assert!(short_thumb.starts_with("data:image/jpeg;base64,"));
+    assert!(magician_backend::domain::validate_cover_image(&short_thumb).is_ok());
+    assert_eq!(count_work_files(), 0);
+
+    // 7. Extreme tall (720x5000) and thin (1000x1) images succeed within bounds.
+    let tall_path = test_dir.join("tall.png");
+    assert!(std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=720x5000:rate=1:duration=1",
+            "-frames:v",
+            "1",
+        ])
+        .arg(&tall_path)
+        .status()
+        .expect("generate tall png")
+        .success());
+    let tall_thumb = extractor
+        .extract_cover_image(
+            &TemporaryMedia {
+                bytes: std::fs::read(&tall_path).unwrap(),
+                mime_type: "image/png".to_string(),
+            },
+            None,
+        )
+        .await
+        .expect("tall 720x5000 image must be resized within height limit");
+    assert!(magician_backend::domain::validate_cover_image(&tall_thumb).is_ok());
+
+    let thin_path = test_dir.join("thin.png");
+    assert!(std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1000x2:rate=1:duration=1",
+            "-vf",
+            "format=rgb24,crop=1000:1:0:0",
+            "-frames:v",
+            "1",
+        ])
+        .arg(&thin_path)
+        .status()
+        .expect("generate thin png")
+        .success());
+    let thin_thumb = extractor
+        .extract_cover_image(
+            &TemporaryMedia {
+                bytes: std::fs::read(&thin_path).unwrap(),
+                mime_type: "image/png".to_string(),
+            },
+            None,
+        )
+        .await
+        .expect("thin 1000x1 image must not fail with zero height");
+    assert!(magician_backend::domain::validate_cover_image(&thin_thumb).is_ok());
+    assert_eq!(count_work_files(), 0);
+
+    // 8. High-entropy 720x1280 image triggers 480px recompression fallback when primary > MAX_COVER_IMAGE_LEN.
+    let noisy_path = test_dir.join("noisy_720x1280.png");
+    assert!(std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "nullsrc=s=720x1280:d=1",
+            "-vf",
+            "geq=random(1)*255:random(2)*255:random(3)*255",
+            "-frames:v",
+            "1",
+        ])
+        .arg(&noisy_path)
+        .status()
+        .expect("generate high-entropy noisy png")
+        .success());
+    // Confirm the primary 720px -q:v 5 encoding actually exceeds MAX_COVER_IMAGE_LEN so the recompression branch is exercised.
+    let primary_probe = std::process::Command::new("ffmpeg")
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-i",
+        ])
+        .arg(&noisy_path)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale='min(720,iw)':'min(1280,ih)':force_original_aspect_ratio=decrease,format=yuvj420p",
+            "-q:v",
+            "5",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "pipe:1",
+        ])
+        .output()
+        .expect("probe primary jpeg size");
+    assert!(primary_probe.status.success());
+    let primary_data_url_len =
+        "data:image/jpeg;base64,".len() + BASE64_STANDARD.encode(&primary_probe.stdout).len();
+    assert!(
+        primary_data_url_len > magician_backend::domain::MAX_COVER_IMAGE_LEN,
+        "expected noisy test image primary data URL ({primary_data_url_len}) to exceed MAX_COVER_IMAGE_LEN"
+    );
+    let recompressed_thumb = extractor
+        .extract_cover_image(
+            &TemporaryMedia {
+                bytes: std::fs::read(&noisy_path).unwrap(),
+                mime_type: "image/png".to_string(),
+            },
+            None,
+        )
+        .await
+        .expect("oversized primary JPEG must succeed after 480px recompression");
+    assert!(recompressed_thumb.len() <= magician_backend::domain::MAX_COVER_IMAGE_LEN);
+    assert!(magician_backend::domain::validate_cover_image(&recompressed_thumb).is_ok());
+    assert_eq!(count_work_files(), 0);
+
+    // 9. Unsupported / disallowed MIME types and empty payloads return None without leaving files.
+    for bad_mime in [
+        "image/svg+xml",
+        "image/svg",
+        "application/octet-stream",
+        "application/pdf",
+        "text/plain",
+    ] {
+        let rejected = extractor
+            .extract_cover_image(
+                &TemporaryMedia {
+                    bytes: b"<svg xmlns='http://www.w3.org/2000/svg'></svg>".to_vec(),
+                    mime_type: bad_mime.to_string(),
+                },
+                None,
+            )
+            .await;
+        assert_eq!(rejected, None, "MIME {bad_mime} must be rejected");
+    }
+    assert_eq!(
+        extractor
+            .extract_cover_image(
+                &TemporaryMedia {
+                    bytes: Vec::new(),
+                    mime_type: "image/jpeg".to_string(),
+                },
+                None,
+            )
+            .await,
+        None
+    );
+    assert_eq!(count_work_files(), 0);
+
+    // 10. Unix-only: verify 0600 temp file mode and immediate timeout abort without 3x retry amplification.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode_log = test_dir.join("seen_mode.txt");
+        let mode_script = test_dir.join("probe_mode.sh");
+        std::fs::write(
+            &mode_script,
+            format!(
+                "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-i\" ]; then\n    (stat -c '%a' \"$2\" 2>/dev/null || stat -f '%Lp' \"$2\") > \"{}\"\n    exit 1\n  fi\n  shift\ndone\nexit 1\n",
+                mode_log.display()
+            ),
+        )
+        .expect("write mode probe script");
+        std::fs::set_permissions(&mode_script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mode_extractor = FfmpegThumbnailExtractor::with_binary_and_timeout(
+            mode_script.to_string_lossy().to_string(),
+            Duration::from_secs(2),
+        )
+        .with_temp_dir(extract_tmp_dir.clone());
+        let _ = mode_extractor
+            .extract_cover_image(
+                &TemporaryMedia {
+                    bytes: b"probe".to_vec(),
+                    mime_type: "image/jpeg".to_string(),
+                },
+                None,
+            )
+            .await;
+        let recorded_mode = std::fs::read_to_string(&mode_log)
+            .expect("mode probe script should record temp file mode");
+        assert_eq!(recorded_mode.trim(), "600");
+        assert_eq!(count_work_files(), 0);
+
+        let count_log = test_dir.join("timeout_invocations.txt");
+        let slow_script = test_dir.join("slow_ffmpeg.sh");
+        std::fs::write(
+            &slow_script,
+            format!(
+                "#!/bin/sh\necho x >> \"{}\"\nexec sleep 5\n",
+                count_log.display()
+            ),
+        )
+        .expect("write slow script");
+        std::fs::set_permissions(&slow_script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let timeout_extractor = FfmpegThumbnailExtractor::with_binary_and_timeout(
+            slow_script.to_string_lossy().to_string(),
+            Duration::from_millis(150),
+        )
+        .with_temp_dir(extract_tmp_dir.clone());
+        let res = timeout_extractor
+            .extract_cover_image(&video_media, Some(12.5))
+            .await;
+        assert_eq!(res, None);
+        let invocations = std::fs::read_to_string(&count_log)
+            .expect("slow script should have been invoked once")
+            .lines()
+            .count();
+        assert_eq!(
+            invocations, 1,
+            "timeout must abort immediately instead of retrying all 3 seek candidates"
+        );
+        assert_eq!(
+            count_work_files(),
+            0,
+            "temp file must be cleaned up by RAII on timeout"
+        );
+    }
+}
+
+#[tokio::test]
+async fn instagram_webhook_stage2_persists_auto_thumbnail_instead_of_cdn_url() {
+    let (app, repo, dispatcher) = make_test_app();
+
+    let payload = json!({
+        "object": "instagram",
+        "entry": [{
+            "messaging": [{
+                "sender": { "id": "ig_sender_auto_thumb" },
+                "message": {
+                    "mid": "m_auto_thumb_1",
+                    "text": "絶品カルボナーラ",
+                    "attachments": [{
+                        "type": "ig_reel",
+                        "payload": {
+                            "url": "https://scontent.cdninstagram.com/v/reel_carbonara.mp4",
+                            "permalink": "https://www.instagram.com/reel/CARBONARA1/"
+                        }
+                    }]
+                }
+            }]
+        }]
+    });
+    let raw_bytes = serde_json::to_vec(&payload).unwrap();
+    let sig = sign_body("test-app-secret", &raw_bytes);
+
+    let resp = app
+        .oneshot(
+            Request::post("/api/webhook/instagram")
+                .header("content-type", "application/json")
+                .header("x-hub-signature-256", &sig)
+                .body(Body::from(raw_bytes))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Before Stage 2 runs, raw CDN URL must never be saved into cover_image.
+    let list = repo
+        .list("default", &RecipeFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].cover_image, None);
+
+    let job = dispatcher.jobs.lock().unwrap().pop().unwrap();
+    let mut stage2 = sample_extracted("完成カルボナーラ", false);
+    stage2.cover_timestamp_seconds = Some(8.5);
+    let expected_jpeg = format!(
+        "data:image/jpeg;base64,{}",
+        BASE64_STANDARD.encode(b"\xff\xd8\xff\xe0carbonara-frame")
+    );
+    let extractor = Arc::new(MockThumbnailExtractor::returning(Some(
+        expected_jpeg.clone(),
+    )));
+    let pipeline = RecipePipeline::new(
+        repo.clone(),
+        Arc::new(MockAiClient::new(
+            Some(Ok(sample_extracted("仮カルボナーラ", false))),
+            Some(Ok(stage2)),
+        )),
+        Arc::new(MockMediaFetcher::ok(vec![0, 0, 0, 24], "video/mp4")),
+        extractor.clone(),
+        Arc::new(RecordingMessenger::default()),
+        "https://magician.example.com".to_string(),
+    );
+    pipeline.execute(job).await;
+
+    let final_recipe = repo.get("default", list[0].id).await.unwrap().unwrap();
+    assert_eq!(final_recipe.status, RecipeStatus::Ready);
+    assert_eq!(
+        final_recipe.cover_image.as_deref(),
+        Some(expected_jpeg.as_str())
+    );
+    let serialized = serde_json::to_string(&final_recipe).unwrap();
+    assert!(!serialized.contains("scontent.cdninstagram.com"));
+    assert_eq!(*extractor.seen_hints.lock().unwrap(), vec![Some(8.5)]);
+}
+
+#[tokio::test]
+async fn repository_update_extraction_rejects_invalid_cover_image_and_draft_skips_timestamp() {
+    // 1. ExtractedRecipe omits cover_timestamp_seconds during serialization (Stage 1 draft -> Stage 2 prompt).
+    let mut draft = sample_extracted("下書き", false);
+    draft.cover_timestamp_seconds = Some(15.0);
+    let draft_json = serde_json::to_string(&draft).unwrap();
+    assert!(
+        !draft_json.contains("cover_timestamp_seconds"),
+        "cover_timestamp_seconds must not be serialized into Stage 2 draft prompt: {draft_json}"
+    );
+
+    // 2. Repository rejects invalid cover_image passed directly to update_extraction.
+    let repo = InMemoryRecipeRepository::new();
+    let created = repo
+        .create(Recipe::new_processing("alice", "検証", None, None))
+        .await
+        .unwrap();
+    let err = repo
+        .update_extraction(
+            "alice",
+            created.id,
+            sample_extracted("更新", false),
+            Some("javascript:alert(1)".to_string()),
+            RecipeStatus::Ready,
+        )
+        .await
+        .expect_err("invalid cover_image must fail validation");
+    assert!(matches!(
+        err,
+        RepoError::Validation(magician_backend::domain::ValidationError::InvalidCoverImage)
+    ));
 }

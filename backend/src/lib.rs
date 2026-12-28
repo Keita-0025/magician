@@ -7,3 +7,4 @@ pub mod instagram;
 pub mod pipeline;
 pub mod rate_limit;
 pub mod repository;
+pub mod thumbnail;

@@ -21,6 +21,7 @@ pub struct AppConfig {
     pub allowed_origins: Vec<String>,
     pub pipeline_concurrency: usize,
     pub media_max_bytes: usize,
+    pub auto_cover_thumbnail: bool,
 }
 
 impl fmt::Debug for AppConfig {
@@ -52,6 +53,7 @@ impl fmt::Debug for AppConfig {
             .field("allowed_origins", &self.allowed_origins)
             .field("pipeline_concurrency", &self.pipeline_concurrency)
             .field("media_max_bytes", &self.media_max_bytes)
+            .field("auto_cover_thumbnail", &self.auto_cover_thumbnail)
             .finish()
     }
 }
@@ -80,6 +82,7 @@ impl Default for AppConfig {
             allowed_origins: Vec::new(),
             pipeline_concurrency: 4,
             media_max_bytes: 14 * 1024 * 1024,
+            auto_cover_thumbnail: true,
         }
     }
 }
@@ -159,8 +162,21 @@ impl AppConfig {
         {
             cfg.media_max_bytes = max_bytes;
         }
+        if let Some(auto_thumb) =
+            non_empty_lookup(&get, "AUTO_COVER_THUMBNAIL").and_then(|v| parse_bool_flag(&v))
+        {
+            cfg.auto_cover_thumbnail = auto_thumb;
+        }
 
         cfg
+    }
+}
+
+fn parse_bool_flag(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
     }
 }
 
