@@ -1,8 +1,10 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
-use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRef, Path, Query, Request, State};
+use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -21,6 +23,7 @@ use tracing::{error, info, warn};
 use url::{Origin, Url};
 use uuid::Uuid;
 
+use crate::auth::{issue_session_token, verify_bearer_credentials};
 use crate::config::AppConfig;
 use crate::domain::{validate_cover_image, Recipe, RecipeFilter, RecipePatch};
 use crate::gemini::TemporaryMedia;
@@ -28,6 +31,7 @@ use crate::instagram::{
     parse_webhook_payload, verify_signature, verify_webhook_token, ParsedInstagramEvent,
 };
 use crate::pipeline::{JobDispatcher, PipelineJob};
+use crate::rate_limit::{extract_client_ip, retry_after_seconds, ApiRateLimiters};
 use crate::repository::{RecipeRepository, RepoError};
 
 const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -41,10 +45,29 @@ pub struct AppState {
     pub config: Arc<AppConfig>,
 }
 
+#[derive(Clone)]
+struct RouterState {
+    app: AppState,
+    rate_limiters: Arc<ApiRateLimiters>,
+}
+
+impl FromRef<RouterState> for AppState {
+    fn from_ref(state: &RouterState) -> Self {
+        state.app.clone()
+    }
+}
+
+impl FromRef<RouterState> for Arc<ApiRateLimiters> {
+    fn from_ref(state: &RouterState) -> Self {
+        Arc::clone(&state.rate_limiters)
+    }
+}
+
 #[derive(Debug)]
 pub struct ApiError {
     status: StatusCode,
     message: String,
+    retry_after_secs: Option<u64>,
 }
 
 impl ApiError {
@@ -52,6 +75,7 @@ impl ApiError {
         Self {
             status: StatusCode::BAD_REQUEST,
             message: msg.into(),
+            retry_after_secs: None,
         }
     }
 
@@ -59,6 +83,7 @@ impl ApiError {
         Self {
             status: StatusCode::UNAUTHORIZED,
             message: msg.into(),
+            retry_after_secs: None,
         }
     }
 
@@ -66,6 +91,7 @@ impl ApiError {
         Self {
             status: StatusCode::FORBIDDEN,
             message: msg.into(),
+            retry_after_secs: None,
         }
     }
 
@@ -73,6 +99,7 @@ impl ApiError {
         Self {
             status: StatusCode::NOT_FOUND,
             message: msg.into(),
+            retry_after_secs: None,
         }
     }
 
@@ -80,6 +107,15 @@ impl ApiError {
         Self {
             status: StatusCode::CONFLICT,
             message: msg.into(),
+            retry_after_secs: None,
+        }
+    }
+
+    pub fn too_many_requests(msg: impl Into<String>, retry_after_secs: u64) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            message: msg.into(),
+            retry_after_secs: Some(retry_after_secs.max(1)),
         }
     }
 
@@ -87,6 +123,7 @@ impl ApiError {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: msg.into(),
+            retry_after_secs: None,
         }
     }
 }
@@ -106,68 +143,328 @@ impl From<RepoError> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let body = Json(json!({ "error": self.message }));
-        (self.status, body).into_response()
+        let mut resp = (self.status, Json(json!({ "error": self.message }))).into_response();
+        if let Some(secs) = self.retry_after_secs {
+            if let Ok(val) = HeaderValue::from_str(&secs.to_string()) {
+                resp.headers_mut().insert(RETRY_AFTER, val);
+            }
+        }
+        resp
     }
 }
 
+const MAX_AUTH_LOGIN_BODY_BYTES: usize = 4 * 1024;
+
 pub fn build_router(state: AppState) -> Router {
+    build_router_with_rate_limiters(state, Arc::new(ApiRateLimiters::default()))
+}
+
+pub fn build_router_with_rate_limiters(
+    state: AppState,
+    rate_limiters: Arc<ApiRateLimiters>,
+) -> Router {
     let cors = build_cors_layer(&state.config.allowed_origins, &state.config.app_base_url);
+    let router_state = RouterState {
+        app: state,
+        rate_limiters,
+    };
+
+    let auth_login_route = Router::new()
+        .route("/api/auth/login", post(auth_login))
+        .layer(DefaultBodyLimit::max(MAX_AUTH_LOGIN_BODY_BYTES))
+        .layer(RequestBodyLimitLayer::new(MAX_AUTH_LOGIN_BODY_BYTES));
+
+    let auth_status_route = Router::new()
+        .route("/api/auth/status", get(auth_status))
+        .route_layer(middleware::from_fn_with_state(
+            router_state.clone(),
+            rate_limit_recipe_api,
+        ));
+
+    let ingest_route = Router::new()
+        .route("/api/recipes/ingest", post(ingest_recipe))
+        .route_layer(middleware::from_fn_with_state(
+            router_state.clone(),
+            require_api_auth,
+        ))
+        .route_layer(middleware::from_fn_with_state(
+            router_state.clone(),
+            rate_limit_recipe_ingest,
+        ));
 
     let recipe_routes = Router::new()
         .route("/api/recipes", get(list_recipes))
-        .route("/api/recipes/ingest", post(ingest_recipe))
         .route(
             "/api/recipes/{id}",
             get(get_recipe).patch(patch_recipe).delete(delete_recipe),
         )
         .route_layer(middleware::from_fn_with_state(
-            state.clone(),
+            router_state.clone(),
             require_api_auth,
+        ))
+        .route_layer(middleware::from_fn_with_state(
+            router_state.clone(),
+            rate_limit_recipe_api,
         ));
 
     Router::new()
         .route("/healthz", get(healthz))
+        .merge(auth_login_route)
+        .merge(auth_status_route)
         .route(
             "/api/webhook/instagram",
             get(instagram_webhook_verify).post(instagram_webhook_receive),
         )
+        .merge(ingest_route)
         .merge(recipe_routes)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(RequestBodyLimitLayer::new(MAX_REQUEST_BODY_BYTES))
         .layer(CompressionLayer::new())
         .layer(cors)
         .layer(TraceLayer::new_for_http())
-        .with_state(state)
+        .with_state(router_state)
 }
 
-async fn require_api_auth(
-    State(state): State<AppState>,
+fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| {
+            let (scheme, token) = raw.trim().split_once(' ')?;
+            if scheme.eq_ignore_ascii_case("bearer") {
+                Some(token.trim())
+            } else {
+                None
+            }
+        })
+        .filter(|t| !t.is_empty())
+}
+
+fn client_ip_from_request(request: &Request) -> String {
+    let connect_ip = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    extract_client_ip(request.headers(), connect_ip)
+}
+
+async fn rate_limit_recipe_ingest(
+    State(limiters): State<Arc<ApiRateLimiters>>,
     request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    if let Some(expected) = state.config.api_auth_token.as_deref() {
-        let provided = request
-            .headers()
-            .get(AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|raw| {
-                let (scheme, token) = raw.trim().split_once(' ')?;
-                if scheme.eq_ignore_ascii_case("bearer") {
-                    Some(token.trim())
-                } else {
-                    None
-                }
-            })
-            .filter(|t| !t.is_empty())
+    let client_ip = client_ip_from_request(&request);
+    if let Err(retry_after) = limiters
+        .recipe_ingest
+        .check_and_record(&client_ip, Instant::now())
+    {
+        let retry_secs = retry_after_seconds(retry_after);
+        warn!(
+            client_ip,
+            retry_after_secs = retry_secs,
+            "rate limit exceeded for recipe ingest"
+        );
+        return Err(ApiError::too_many_requests(
+            "too many recipe ingest requests",
+            retry_secs,
+        ));
+    }
+
+    Ok(next.run(request).await)
+}
+
+async fn rate_limit_recipe_api(
+    State(limiters): State<Arc<ApiRateLimiters>>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let client_ip = client_ip_from_request(&request);
+    if let Err(retry_after) = limiters
+        .recipe_api
+        .check_and_record(&client_ip, Instant::now())
+    {
+        let retry_secs = retry_after_seconds(retry_after);
+        warn!(
+            client_ip,
+            retry_after_secs = retry_secs,
+            "rate limit exceeded for recipe API"
+        );
+        return Err(ApiError::too_many_requests("too many requests", retry_secs));
+    }
+
+    Ok(next.run(request).await)
+}
+
+async fn require_api_auth(
+    State(state): State<RouterState>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    if let Some(expected) = state.app.config.api_auth_token.as_deref() {
+        let provided = extract_bearer_token(request.headers())
             .ok_or_else(|| ApiError::unauthorized("missing or invalid authorization token"))?;
 
-        if !verify_webhook_token(expected, provided) {
+        let client_ip = client_ip_from_request(&request);
+        let now_instant = Instant::now();
+        if let Err(retry_after) = state
+            .rate_limiters
+            .login_failures
+            .check_only(&client_ip, now_instant)
+        {
+            let retry_secs = retry_after_seconds(retry_after);
+            warn!(
+                client_ip,
+                retry_after_secs = retry_secs,
+                "blocked API request due to auth brute-force lockout"
+            );
+            return Err(ApiError::too_many_requests(
+                "too many failed authentication attempts",
+                retry_secs,
+            ));
+        }
+
+        if !verify_bearer_credentials(expected, provided, Utc::now().timestamp()) {
+            state
+                .rate_limiters
+                .login_failures
+                .record(&client_ip, now_instant);
             return Err(ApiError::unauthorized("invalid authorization token"));
         }
     }
 
     Ok(next.run(request).await)
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthLoginRequest {
+    passcode: String,
+}
+
+#[derive(Debug, Serialize)]
+struct AuthLoginResponse {
+    auth_required: bool,
+    token: Option<String>,
+    expires_at: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct AuthStatusResponse {
+    auth_required: bool,
+    authenticated: bool,
+}
+
+async fn auth_login(
+    State(state): State<RouterState>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+    Json(payload): Json<AuthLoginRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let Some(expected) = state.app.config.api_auth_token.as_deref() else {
+        return Ok(Json(AuthLoginResponse {
+            auth_required: false,
+            token: None,
+            expires_at: None,
+        }));
+    };
+
+    let connect_ip = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    let client_ip = extract_client_ip(&headers, connect_ip);
+    let now_instant = Instant::now();
+
+    if let Err(retry_after) = state
+        .rate_limiters
+        .login_failures
+        .check_only(&client_ip, now_instant)
+    {
+        let retry_secs = retry_after_seconds(retry_after);
+        warn!(
+            client_ip,
+            retry_after_secs = retry_secs,
+            "blocked login attempt due to brute-force lockout"
+        );
+        return Err(ApiError::too_many_requests(
+            "too many failed login attempts",
+            retry_secs,
+        ));
+    }
+
+    if !verify_webhook_token(expected, &payload.passcode) {
+        state
+            .rate_limiters
+            .login_failures
+            .record(&client_ip, now_instant);
+        warn!(client_ip, "rejected login with invalid passcode");
+        return Err(ApiError::unauthorized("invalid passcode"));
+    }
+
+    state.rate_limiters.login_failures.clear(&client_ip);
+
+    let issued = issue_session_token(expected, Utc::now())
+        .ok_or_else(|| ApiError::internal("failed to issue session token"))?;
+
+    Ok(Json(AuthLoginResponse {
+        auth_required: true,
+        token: Some(issued.token),
+        expires_at: Some(issued.expires_at.to_rfc3339()),
+    }))
+}
+
+async fn auth_status(
+    State(state): State<RouterState>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+) -> Result<impl IntoResponse, ApiError> {
+    let Some(expected) = state.app.config.api_auth_token.as_deref() else {
+        return Ok(Json(AuthStatusResponse {
+            auth_required: false,
+            authenticated: true,
+        }));
+    };
+
+    let Some(provided) = extract_bearer_token(&headers) else {
+        return Ok(Json(AuthStatusResponse {
+            auth_required: true,
+            authenticated: false,
+        }));
+    };
+
+    let connect_ip = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    let client_ip = extract_client_ip(&headers, connect_ip);
+    let now_instant = Instant::now();
+
+    if let Err(retry_after) = state
+        .rate_limiters
+        .login_failures
+        .check_only(&client_ip, now_instant)
+    {
+        let retry_secs = retry_after_seconds(retry_after);
+        warn!(
+            client_ip,
+            retry_after_secs = retry_secs,
+            "blocked auth status check due to brute-force lockout"
+        );
+        return Err(ApiError::too_many_requests(
+            "too many failed authentication attempts",
+            retry_secs,
+        ));
+    }
+
+    let authenticated = verify_bearer_credentials(expected, provided, Utc::now().timestamp());
+    if !authenticated {
+        state
+            .rate_limiters
+            .login_failures
+            .record(&client_ip, now_instant);
+    }
+
+    Ok(Json(AuthStatusResponse {
+        auth_required: true,
+        authenticated,
+    }))
 }
 
 fn origin_from_base_url(app_base_url: &str) -> Option<HeaderValue> {
@@ -216,7 +513,7 @@ fn build_cors_layer(allowed_origins: &[String], app_base_url: &str) -> CorsLayer
             ACCEPT,
             HeaderName::from_static(OWNER_ID_HEADER),
         ])
-        .expose_headers([CONTENT_TYPE])
+        .expose_headers([CONTENT_TYPE, RETRY_AFTER])
 }
 
 fn extract_owner_id(headers: &HeaderMap, config: &AppConfig) -> String {
@@ -363,7 +660,12 @@ async fn instagram_webhook_receive(
                     );
                     let _ = state
                         .repo
-                        .mark_failed(&owner_id, created.id, err.to_string())
+                        .mark_failed(
+                            &owner_id,
+                            created.id,
+                            "レシピ解析ジョブの開始に失敗しました。しばらくしてから再度お試しください。"
+                                .to_string(),
+                        )
                         .await;
                 } else {
                     queued += 1;
@@ -486,7 +788,12 @@ async fn ingest_recipe(
         error!(recipe_id = %created.id, error = %err, "failed to dispatch ingest job");
         let _ = state
             .repo
-            .mark_failed(&owner_id, created.id, err.to_string())
+            .mark_failed(
+                &owner_id,
+                created.id,
+                "レシピ解析ジョブの開始に失敗しました。しばらくしてから再度お試しください。"
+                    .to_string(),
+            )
             .await;
         return Err(ApiError::internal("failed to queue recipe extraction job"));
     }

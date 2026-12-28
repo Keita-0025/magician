@@ -27,6 +27,7 @@ Instagram DM で投稿・リールを共有するだけで、AI（Gemini API）�
 ├── backend/                  # Rust (Axum + Tokio + sqlx) API サーバー & Dockerfile
 ├── frontend/                 # Svelte 5 SPA + Vite + PWA
 ├── migrations/               # PostgreSQL マイグレーション SQL
+├── scripts/                  # GCP Secret Manager ローテーションスクリプト
 ├── docker-compose.yml        # ローカル開発用 Postgres + Backend
 ├── .env.example              # 環境変数テンプレート（機密値は入れない）
 └── .github/workflows/ci.yml  # Rust & Svelte 5 CI
@@ -81,6 +82,8 @@ VITE_API_BASE_URL=http://localhost:8080 npm run dev
 | Method | Path | 用途 |
 | --- | --- | --- |
 | `GET` | `/healthz` | ヘルスチェック |
+| `GET` | `/api/auth/status` | 認証要否・現在のセッション有効状態の確認（公開エンドポイント） |
+| `POST` | `/api/auth/login` | パスコード検証とサーバー署名済みセッショントークン（有効期限30日）の発行 |
 | `GET` | `/api/webhook/instagram` | Meta Webhook 検証チャレンジ |
 | `POST` | `/api/webhook/instagram` | Instagram DM Webhook 受信（`X-Hub-Signature-256` 検証後に即時 `200 OK`） |
 | `GET` | `/api/recipes` | 一覧取得（`q`, `tag`, `updated_since`, `favorite`、ヘッダ `X-Owner-Id`） |
@@ -129,7 +132,7 @@ VITE_API_BASE_URL=http://localhost:8080 npm run dev
 ### 2. AI — Gemini API
 
 1. [Google AI Studio](https://aistudio.google.com/) で `GEMINI_API_KEY` を発行します。
-2. 使用モデルは既定で `gemini-2.5-flash`（`GEMINI_MODEL` で変更可能）です。
+2. 使用モデルは既定で `gemini-3.5-flash-lite`（`GEMINI_MODEL` で変更可能）です。
 
 ### 3. Backend — Google Cloud Run（`min-instances=0`）
 
@@ -146,12 +149,13 @@ gcloud run deploy magician-api \
   --memory 512Mi \
   --cpu 1 \
   --no-cpu-throttling \
-  --set-env-vars "APP_BASE_URL=https://magician.pages.dev,ALLOWED_ORIGINS=https://magician.pages.dev,DEFAULT_OWNER_ID=default,INSTAGRAM_OWNER_ID=default,GEMINI_MODEL=gemini-2.5-flash" \
+  --set-env-vars "APP_BASE_URL=https://magician.pages.dev,ALLOWED_ORIGINS=https://magician.pages.dev,DEFAULT_OWNER_ID=default,INSTAGRAM_OWNER_ID=default,GEMINI_MODEL=gemini-3.5-flash-lite" \
   --set-secrets "DATABASE_URL=magician-db-url:latest,GEMINI_API_KEY=magician-gemini-key:latest,INSTAGRAM_VERIFY_TOKEN=magician-ig-verify:latest,INSTAGRAM_APP_SECRET=magician-ig-secret:latest,API_AUTH_TOKEN=magician-api-token:latest"
 ```
 
 > **運用上の注意**:
-> - **セキュリティ**: Cloud Run を `--allow-unauthenticated` で公開する際は `API_AUTH_TOKEN` を設定し（フロント側も `VITE_API_AUTH_TOKEN` を設定）、第三者による `/api/recipes*` 閲覧・削除や Gemini API クォータ消費を防いでください。`ALLOWED_ORIGINS` もフロントの本番オリジンに限定してください。
+> - **個人専用パスコード認証とシークレット非埋め込み**: Cloud Run を `--allow-unauthenticated` で公開する際は `API_AUTH_TOKEN` を設定し、`ALLOWED_ORIGINS` をフロントの本番オリジンに限定してください。フロントエンドの公開 JS バンドルには一切シークレットを埋め込まず、初回アクセス時にロック画面からパスコードを入力して `POST /api/auth/login` でサーバー署名済みセッショントークン（HMAC-SHA256・30日間有効）を取得し、`localStorage` に保持します。`API_AUTH_TOKEN` をローテーションすると発行済みの全セッショントークンが自動的に失効します。CLI / スクリプトからは従来どおり `Authorization: Bearer <API_AUTH_TOKEN>` も利用できます。
+> - **レート制限（インプロセス・無料枠対応）**: `POST /api/auth/login` は IP ごとに 15 分間で 5 回失敗すると `429 Too Many Requests`（`Retry-After` 付き）でロックアウトします。`POST /api/recipes/ingest` は 10 分間に 20 リクエスト、その他の `/api/recipes*` は 1 分間に 120 リクエストまでに制限されます。
 > - **バックグラウンド解析と CPU 割り当て**: MVP は Webhook (`200 OK`) / 手動投入 (`202 Accepted`) の返却後にインプロセスで Gemini 解析を完了させるため、`--no-cpu-throttling` と `--memory 512Mi`（メディア一時バッファ余裕分）を推奨しています。リクエスト外課金を完全にゼロへ抑えたい場合は、`JobDispatcher` trait を Cloud Tasks（将来は AWS SQS）へ差し替えて別 HTTP リクエスト内で解析する構成に移行できます。
 > - `gcloud run deploy --source .` で Dockerfile パスを指定できない環境では、Cloud Build / `docker build -f backend/Dockerfile -t <IMAGE> .` で Artifact Registry へ push してから `--image <IMAGE>` でデプロイしてください。
 
@@ -162,8 +166,26 @@ gcloud run deploy magician-api \
    - **Root directory**: `frontend`
    - **Build command**: `npm run build`
    - **Build output directory**: `dist`
-3. 環境変数に `VITE_API_BASE_URL=https://<your-cloud-run-url>`（認証有効時は `VITE_API_AUTH_TOKEN` も）を設定してデプロイします。
-4. SPA ルーティングはハッシュベース（`#/recipes/{id}`）を採用しているため、追加のリダイレクト設定なしで DM の直リンクが動作します。
+3. 環境変数には公開 API オリジン `VITE_API_BASE_URL=https://<your-cloud-run-url>` のみを設定してデプロイします（認証トークン等のシークレットはフロント環境変数に設定しません）。
+4. SPA ルーティングはハッシュベース（`#/recipes/{id}`）を採用しているため、追加のリダイレクト設定なしで DM の直リンクが動作します（未認証時はロック画面で解除後に該当レシピを表示します）。
+
+### 5. ワンコマンド秘密鍵ローテーション（GCP Secret Manager）
+
+`scripts/rotate-secret.sh` で Secret Manager の新バージョン追加・Cloud Run ローリング反映・実エンドポイント疎通確認・旧バージョン破棄（無料枠 6 バージョン上限内に維持）をまとめて実行できます。秘密値は標準出力・標準エラーに一切出力されません。
+
+```sh
+# 実行計画の確認（GCP を変更しない dry-run）
+scripts/rotate-secret.sh --secret api-token --dry-run
+
+# パスコード（API_AUTH_TOKEN）を自動生成してローテーション（旧セッショントークンも即時失効）
+scripts/rotate-secret.sh --secret api-token
+
+# 任意のパスコードや外部発行シークレットをファイル経由でローテーション（通常ファイル・非シンボリックリンクのみ許可）
+scripts/rotate-secret.sh --secret gemini-key --value-file /path/to/new-gemini-key.txt
+scripts/rotate-secret.sh --secret ig-secret --value-file /path/to/new-ig-secret.txt
+```
+
+対応シークレットキー: `api-token`, `gemini-key`, `ig-verify`, `ig-secret`, `ig-token`, `db-url`（`--project` / `--region` / `--service` で対象を上書き可能）。
 
 ---
 

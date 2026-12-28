@@ -11,6 +11,8 @@
     activeTag: string | null;
     favoritesOnly: boolean;
     syncState: SyncState;
+    showLockButton?: boolean;
+    onLock?: () => void;
     onQueryChange: (value: string) => void;
     onTagSelect: (tag: string | null) => void;
     onFavoritesToggle: (only: boolean) => void;
@@ -27,6 +29,8 @@
     activeTag,
     favoritesOnly,
     syncState,
+    showLockButton = false,
+    onLock,
     onQueryChange,
     onTagSelect,
     onFavoritesToggle,
@@ -127,12 +131,39 @@
       {/if}
     </div>
 
-    <button type="button" class="add-pill-btn" onclick={onOpenIngest}>
-      <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
-        <path d="M8 3v10M3 8h10" />
-      </svg>
-      <span>追加</span>
-    </button>
+    <div class="list-header-actions">
+      {#if showLockButton && onLock}
+        <button
+          type="button"
+          class="header-lock-btn"
+          onclick={onLock}
+          aria-label="アプリをロック"
+          title="アプリをロック"
+        >
+          <svg
+            viewBox="0 0 24 24"
+            width="16"
+            height="16"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.9"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <rect x="4" y="11" width="16" height="10" rx="2.5" />
+            <path d="M8 11V7.5a4 4 0 0 1 8 0V11" />
+          </svg>
+        </button>
+      {/if}
+
+      <button type="button" class="add-pill-btn" onclick={onOpenIngest}>
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+          <path d="M8 3v10M3 8h10" />
+        </svg>
+        <span>追加</span>
+      </button>
+    </div>
   </header>
 
   <div class="search-block">
@@ -213,6 +244,8 @@
           <button type="button" class="inline-outline-btn" onclick={clearAllFilters}>
             絞り込みをリセット
           </button>
+        {:else if syncState === 'syncing'}
+          <p>レシピを読み込んでいます...</p>
         {:else}
           <h2>まだレシピがありません</h2>
           <p>Instagram の投稿や料理メモ、写真から最初のレシピを追加しましょう。</p>

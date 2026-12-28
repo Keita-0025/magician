@@ -5,13 +5,87 @@ import type {
   UpdateRecipeRequest,
 } from './types';
 
+export const SESSION_TOKEN_STORAGE_KEY = 'magician_session_token';
+
+export interface AuthStatusResponse {
+  auth_required: boolean;
+  authenticated: boolean;
+}
+
+export interface LoginResponse {
+  auth_required: boolean;
+  token: string | null;
+  expires_at: string | null;
+}
+
 export class ApiError extends Error {
   readonly status: number;
+  readonly retryAfterSeconds: number | null;
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, retryAfterSeconds: number | null = null) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}
+
+let fallbackSessionToken = '';
+
+function getLocalStorageSafe(): Storage | null {
+  try {
+    if (typeof globalThis.localStorage === 'undefined') {
+      return null;
+    }
+    return globalThis.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+export function getSessionToken(): string {
+  const storage = getLocalStorageSafe();
+  if (storage) {
+    try {
+      const stored = storage.getItem(SESSION_TOKEN_STORAGE_KEY)?.trim() || '';
+      if (stored) {
+        return stored;
+      }
+    } catch {
+      // Fall through to in-memory fallback token.
+    }
+  }
+  return fallbackSessionToken;
+}
+
+export function setSessionToken(token: string): void {
+  const trimmed = token.trim();
+  if (!trimmed) {
+    clearSessionToken();
+    return;
+  }
+
+  const storage = getLocalStorageSafe();
+  if (storage) {
+    try {
+      storage.setItem(SESSION_TOKEN_STORAGE_KEY, trimmed);
+      fallbackSessionToken = '';
+      return;
+    } catch {
+      // Fall back to in-memory token when localStorage is unavailable or full.
+    }
+  }
+  fallbackSessionToken = trimmed;
+}
+
+export function clearSessionToken(): void {
+  fallbackSessionToken = '';
+  const storage = getLocalStorageSafe();
+  if (!storage) return;
+  try {
+    storage.removeItem(SESSION_TOKEN_STORAGE_KEY);
+  } catch {
+    // Ignore storage access errors.
   }
 }
 
@@ -28,11 +102,10 @@ function getOwnerId(): string {
   return import.meta.env.VITE_OWNER_ID?.trim() || '';
 }
 
-function getAuthToken(): string {
-  return import.meta.env.VITE_API_AUTH_TOKEN?.trim() || '';
-}
-
-export function buildHeaders(hasJsonBody: boolean): Record<string, string> {
+export function buildHeaders(
+  hasJsonBody: boolean,
+  options: { includeAuth?: boolean } = {},
+): Record<string, string> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
   };
@@ -43,17 +116,28 @@ export function buildHeaders(hasJsonBody: boolean): Record<string, string> {
   if (ownerId) {
     headers['X-Owner-Id'] = ownerId;
   }
-  const authToken = getAuthToken();
-  if (authToken) {
-    headers['Authorization'] = `Bearer ${authToken}`;
+  if (options.includeAuth !== false) {
+    const sessionToken = getSessionToken();
+    if (sessionToken) {
+      headers['Authorization'] = `Bearer ${sessionToken}`;
+    }
   }
   return headers;
+}
+
+function parseRetryAfterSeconds(headerValue: string | null): number | null {
+  if (!headerValue) return null;
+  const trimmed = headerValue.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
 async function requestJson<T>(
   path: string,
   init: RequestInit = {},
   timeoutMs = 8000,
+  options: { includeAuth?: boolean } = {},
 ): Promise<T> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -62,7 +146,7 @@ async function requestJson<T>(
     const response = await fetch(`${getApiBase()}${path}`, {
       ...init,
       headers: {
-        ...buildHeaders(Boolean(init.body)),
+        ...buildHeaders(Boolean(init.body), options),
         ...(init.headers ?? {}),
       },
       signal: controller.signal,
@@ -76,7 +160,8 @@ async function requestJson<T>(
       } catch {
         // ignore body read errors
       }
-      throw new ApiError(detail, response.status);
+      const retryAfterSeconds = parseRetryAfterSeconds(response.headers.get('retry-after'));
+      throw new ApiError(detail, response.status, retryAfterSeconds);
     }
 
     if (response.status === 204) {
@@ -92,6 +177,48 @@ async function requestJson<T>(
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function fetchAuthStatus(): Promise<AuthStatusResponse> {
+  const data = await requestJson<Partial<AuthStatusResponse>>(
+    '/api/auth/status',
+    { method: 'GET' },
+    5000,
+  );
+  if (
+    typeof data?.auth_required !== 'boolean' ||
+    typeof data?.authenticated !== 'boolean'
+  ) {
+    throw new ApiError('Unexpected auth status payload from API', 500);
+  }
+  return {
+    auth_required: data.auth_required,
+    authenticated: data.authenticated,
+  };
+}
+
+export async function loginWithPasscode(passcode: string): Promise<LoginResponse> {
+  const data = await requestJson<Partial<LoginResponse>>(
+    '/api/auth/login',
+    {
+      method: 'POST',
+      body: JSON.stringify({ passcode }),
+    },
+    10000,
+    { includeAuth: false },
+  );
+  if (typeof data?.auth_required !== 'boolean') {
+    throw new ApiError('Unexpected login payload from API', 500);
+  }
+  const token = typeof data.token === 'string' ? data.token.trim() : null;
+  if (data.auth_required && !token) {
+    throw new ApiError('Missing session token in login response', 500);
+  }
+  return {
+    auth_required: data.auth_required,
+    token,
+    expires_at: typeof data.expires_at === 'string' ? data.expires_at : null,
+  };
 }
 
 export async function fetchRecipes(

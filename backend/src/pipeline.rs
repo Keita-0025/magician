@@ -148,8 +148,12 @@ impl RecipePipeline {
                         "Stage 1 text extraction failed"
                     );
                     if !has_media {
-                        self.fail_recipe(&job.owner_id, job.recipe_id, err.to_string())
-                            .await;
+                        self.fail_recipe(
+                            &job.owner_id,
+                            job.recipe_id,
+                            err.user_facing_message().to_string(),
+                        )
+                        .await;
                         return;
                     }
                     stage1_err = Some(err.to_string());
@@ -264,12 +268,18 @@ impl RecipePipeline {
                         }
                         final_title = Some(draft.title);
                     } else {
-                        let combined_error = match stage1_err {
-                            Some(s1) => format!("Stage 1 failed ({s1}); Stage 2 failed ({err})"),
-                            None => err.to_string(),
-                        };
-                        self.fail_recipe(&job.owner_id, job.recipe_id, combined_error)
-                            .await;
+                        error!(
+                            recipe_id = %job.recipe_id,
+                            stage1_error = stage1_err.as_deref().unwrap_or(""),
+                            stage2_error = %err,
+                            "recipe extraction pipeline failed"
+                        );
+                        self.fail_recipe(
+                            &job.owner_id,
+                            job.recipe_id,
+                            err.user_facing_message().to_string(),
+                        )
+                        .await;
                         return;
                     }
                 }

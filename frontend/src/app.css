@@ -1413,3 +1413,136 @@ a {
 .ingest-submit-btn {
   flex: 1;
 }
+
+/* =========================================================
+   Header Lock Button & Passcode Lock Screen
+   ========================================================= */
+.list-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.header-lock-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--soft);
+  color: var(--sub);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition:
+    background-color 140ms ease,
+    color 140ms ease,
+    border-color 140ms ease;
+}
+
+.header-lock-btn:hover {
+  border-color: var(--line-mid);
+  color: var(--ink);
+}
+
+.header-lock-btn:active {
+  background: var(--band);
+}
+
+.app-shell:has(.lock-screen) {
+  padding-bottom: 0;
+}
+
+.lock-screen {
+  min-height: 100dvh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: calc(max(env(safe-area-inset-top, 0px), 20px) + 12px) 20px
+    calc(max(env(safe-area-inset-bottom, 0px), 24px) + 24px);
+  background: linear-gradient(180deg, #faf7f2 0%, var(--band) 100%);
+}
+
+.lock-card {
+  width: 100%;
+  max-width: 360px;
+  padding: 32px 24px 28px;
+  border-radius: 20px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  box-shadow: 0 10px 30px rgba(29, 27, 26, 0.06);
+  text-align: center;
+}
+
+.lock-emblem {
+  width: 56px;
+  height: 56px;
+  margin: 0 auto 16px;
+  border-radius: 16px;
+  background: #fbf1ee;
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.lock-title {
+  margin: 0;
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+}
+
+.lock-subtitle {
+  margin: 6px 0 24px;
+  font-size: 13.5px;
+  color: var(--sub);
+}
+
+.lock-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  text-align: left;
+}
+
+.lock-input {
+  width: 100%;
+  height: 46px;
+  padding: 0 14px;
+  border-radius: 12px;
+  border: 1px solid var(--line-mid);
+  background: var(--soft);
+  color: var(--ink);
+  font-size: 16px;
+  appearance: none;
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease;
+}
+
+.lock-input::placeholder {
+  color: var(--muted);
+}
+
+.lock-input:focus {
+  border-color: var(--accent);
+  background: var(--bg);
+}
+
+.lock-input:disabled {
+  opacity: 0.6;
+}
+
+.lock-error {
+  text-align: left;
+  background: #fdf5f3;
+}
+
+.lock-submit-btn {
+  width: 100%;
+  min-height: 46px;
+  border-radius: 12px;
+  font-size: 15px;
+}
