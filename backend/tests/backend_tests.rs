@@ -206,6 +206,8 @@ impl MediaFetcher for MockMediaFetcher {
 #[derive(Default)]
 struct RecordingMessenger {
     replies: Mutex<Vec<(String, String, String)>>,
+    duplicate_replies: Mutex<Vec<(String, String, String)>>,
+    fail_duplicate: bool,
 }
 
 #[async_trait]
@@ -222,6 +224,24 @@ impl InstagramMessenger for RecordingMessenger {
             recipe_url.to_string(),
         ));
         Ok(())
+    }
+
+    async fn send_duplicate_recipe_reply(
+        &self,
+        recipient_id: &str,
+        title: &str,
+        recipe_url: &str,
+    ) -> Result<(), String> {
+        self.duplicate_replies.lock().unwrap().push((
+            recipient_id.to_string(),
+            title.to_string(),
+            recipe_url.to_string(),
+        ));
+        if self.fail_duplicate {
+            Err("simulated Graph API error".to_string())
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -261,6 +281,14 @@ impl RecipeRepository for StatusTrackingRepo {
         mid: &str,
     ) -> Result<Option<Uuid>, RepoError> {
         self.inner.find_by_source_message_id(owner_id, mid).await
+    }
+
+    async fn find_active_duplicate(
+        &self,
+        owner_id: &str,
+        keys: &magician_backend::dedup::SourceDedupKeys,
+    ) -> Result<Option<Recipe>, RepoError> {
+        self.inner.find_active_duplicate(owner_id, keys).await
     }
 
     async fn list(&self, owner_id: &str, filter: &RecipeFilter) -> Result<Vec<Recipe>, RepoError> {
@@ -715,6 +743,19 @@ fn make_test_app() -> (
     Arc<InMemoryRecipeRepository>,
     Arc<RecordingDispatcher>,
 ) {
+    let (app, repo, dispatcher, _) =
+        make_test_app_with_messenger(Arc::new(RecordingMessenger::default()));
+    (app, repo, dispatcher)
+}
+
+fn make_test_app_with_messenger(
+    messenger: Arc<RecordingMessenger>,
+) -> (
+    axum::Router,
+    Arc<InMemoryRecipeRepository>,
+    Arc<RecordingDispatcher>,
+    Arc<RecordingMessenger>,
+) {
     let repo = Arc::new(InMemoryRecipeRepository::new());
     let dispatcher = Arc::new(RecordingDispatcher::default());
     let config = Arc::new(AppConfig {
@@ -726,9 +767,10 @@ fn make_test_app() -> (
     let app = build_router(AppState {
         repo: repo.clone(),
         dispatcher: dispatcher.clone(),
+        messenger: messenger.clone(),
         config,
     });
-    (app, repo, dispatcher)
+    (app, repo, dispatcher, messenger)
 }
 
 #[tokio::test]
@@ -1799,6 +1841,7 @@ async fn cors_fails_closed_and_api_auth_token_protects_recipe_routes() {
     let app = build_router(AppState {
         repo: repo.clone(),
         dispatcher: dispatcher.clone(),
+        messenger: Arc::new(magician_backend::instagram::NoopInstagramMessenger),
         config,
     });
 
@@ -1839,6 +1882,7 @@ async fn cors_fails_closed_and_api_auth_token_protects_recipe_routes() {
     let invalid_cors_app = build_router(AppState {
         repo: repo.clone(),
         dispatcher: dispatcher.clone(),
+        messenger: Arc::new(magician_backend::instagram::NoopInstagramMessenger),
         config: Arc::new(AppConfig {
             app_base_url: "not-a-valid-url".to_string(),
             allowed_origins: vec!["bad\norigin".to_string()],
@@ -1860,6 +1904,7 @@ async fn cors_fails_closed_and_api_auth_token_protects_recipe_routes() {
     let wildcard_app = build_router(AppState {
         repo: repo.clone(),
         dispatcher: dispatcher.clone(),
+        messenger: Arc::new(magician_backend::instagram::NoopInstagramMessenger),
         config: Arc::new(AppConfig {
             allowed_origins: vec!["*".to_string()],
             ..AppConfig::default()
@@ -3120,6 +3165,7 @@ async fn auth_login_status_session_rotation_and_bruteforce_lockout() {
     let app_v1 = build_router(AppState {
         repo: repo.clone(),
         dispatcher: dispatcher.clone(),
+        messenger: Arc::new(magician_backend::instagram::NoopInstagramMessenger),
         config: Arc::new(AppConfig {
             api_auth_token: Some("cozy-kitchen-passcode".to_string()),
             ..AppConfig::default()
@@ -3217,6 +3263,7 @@ async fn auth_login_status_session_rotation_and_bruteforce_lockout() {
     let app_v2 = build_router(AppState {
         repo: repo.clone(),
         dispatcher: dispatcher.clone(),
+        messenger: Arc::new(magician_backend::instagram::NoopInstagramMessenger),
         config: Arc::new(AppConfig {
             api_auth_token: Some("rotated-passcode-v2".to_string()),
             ..AppConfig::default()
@@ -4407,4 +4454,1213 @@ async fn repository_update_extraction_rejects_invalid_cover_image_and_draft_skip
         err,
         RepoError::Validation(magician_backend::domain::ValidationError::InvalidCoverImage)
     ));
+}
+
+// ---------------------------------------------------------------------------
+// 9. Ingress deduplication tests (URL normalization, content ID, fallback,
+//    cross-channel, failed retry, owner isolation, DM reply, CORS, Postgres)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn dedup_url_normalization_and_content_id_extraction() {
+    use magician_backend::dedup::{
+        compute_caption_fingerprint, compute_image_fingerprint, extract_instagram_content_id,
+        normalize_source_url, MIN_CAPTION_FINGERPRINT_CHARS,
+    };
+
+    // Instagram URL variants canonicalize to the same shortcode URL, preserving case.
+    let expected = Some("https://www.instagram.com/p/AbCd_123-Xy/".to_string());
+    for raw in [
+        "https://www.instagram.com/p/AbCd_123-Xy/",
+        "https://instagram.com/reel/AbCd_123-Xy?igsh=MzRlODBiNWFlZA==",
+        "http://m.instagram.com/reels/AbCd_123-Xy/?utm_source=ig_web_copy_link&utm_medium=share",
+        "https://instagr.am/tv/AbCd_123-Xy#section",
+        "https://www.instagram.com/chef_taro/reel/AbCd_123-Xy/?igsh=abc&utm_campaign=test",
+        "https://www.instagram.com/chef_taro/p/AbCd_123-Xy",
+    ] {
+        assert_eq!(normalize_source_url(raw), expected, "failed for {raw}");
+    }
+
+    // Shortcode case sensitivity must be preserved.
+    assert_ne!(
+        normalize_source_url("https://www.instagram.com/reel/AbCd123/"),
+        normalize_source_url("https://www.instagram.com/reel/abcd123/"),
+    );
+
+    // Reserved segments like `/share/reel/<token>` are not misclassified as `/<username>/reel/<shortcode>`.
+    assert_ne!(
+        normalize_source_url("https://www.instagram.com/share/reel/Token123/"),
+        Some("https://www.instagram.com/p/Token123/".to_string()),
+    );
+
+    // Ephemeral Instagram/Meta CDN URLs must never be used as URL dedup keys.
+    for cdn_url in [
+        "https://scontent-nrt1-1.cdninstagram.com/v/t51.2885-15/123.jpg?oh=abc&oe=def",
+        "https://video.xx.fbcdn.net/v/t42.1790-2/clip.mp4?_nc_cat=1",
+        "https://lookaside.fbsbx.com/ig_messaging_cdn/?asset_id=999",
+    ] {
+        assert_eq!(
+            normalize_source_url(cdn_url),
+            None,
+            "CDN URL must be ignored: {cdn_url}"
+        );
+    }
+
+    // General URL normalization: lowercase scheme/host, strip fragment, normalize trailing slash,
+    // remove tracking params, and sort remaining query params.
+    assert_eq!(
+        normalize_source_url(
+            "HTTPS://Example.COM/recipes/curry/?utm_source=ig&b=2&fbclid=xyz&a=1&si=foo#top"
+        ),
+        Some("https://example.com/recipes/curry?a=1&b=2".to_string()),
+    );
+    assert_eq!(
+        normalize_source_url("https://example.com/recipes/curry?a=1&b=2&gclid=999"),
+        Some("https://example.com/recipes/curry?a=1&b=2".to_string()),
+    );
+
+    // Content ID extraction handles both string and numeric JSON values with reel priority.
+    assert_eq!(
+        extract_instagram_content_id(Some(&json!("123456")), None),
+        Some("ig:reel:123456".to_string())
+    );
+    assert_eq!(
+        extract_instagram_content_id(Some(&json!(123456_u64)), None),
+        Some("ig:reel:123456".to_string())
+    );
+    assert_eq!(
+        extract_instagram_content_id(None, Some(&json!(987654_u64))),
+        Some("ig:post:987654".to_string())
+    );
+    assert_eq!(
+        extract_instagram_content_id(Some(&json!("111")), Some(&json!("222"))),
+        Some("ig:reel:111".to_string())
+    );
+    assert_eq!(
+        extract_instagram_content_id(Some(&json!("   ")), Some(&json!("222"))),
+        Some("ig:post:222".to_string())
+    );
+    assert_eq!(
+        extract_instagram_content_id(Some(&json!(true)), Some(&json!(null))),
+        None
+    );
+
+    // Caption fingerprint normalizes whitespace/newlines and skips short captions.
+    let short = "唐揚げの作り方";
+    assert!(short.chars().count() < MIN_CAPTION_FINGERPRINT_CHARS);
+    assert_eq!(compute_caption_fingerprint(None, short), None);
+
+    let fp1 = compute_caption_fingerprint(
+        Some("@Chef_Taro"),
+        "鶏もも肉300gに醤油大さじ2・みりん大さじ2・酒大さじ2を揉み込んで\nカリッと揚げる定番唐揚げレシピ",
+    )
+    .expect("long caption should produce fingerprint");
+    let fp2 = compute_caption_fingerprint(
+        Some("chef_taro"),
+        "  鶏もも肉300gに醤油大さじ2・みりん大さじ2・酒大さじ2を揉み込んで   カリッと揚げる定番唐揚げレシピ  ",
+    )
+    .expect("whitespace-variant caption should produce fingerprint");
+    assert_eq!(fp1, fp2);
+    assert!(fp1.starts_with("caption:"));
+
+    // Image fingerprint hashes raw bytes deterministically.
+    let img_fp = compute_image_fingerprint(b"\xff\xd8\xff\xe0test-image").unwrap();
+    assert!(img_fp.starts_with("image:"));
+    assert_eq!(
+        img_fp,
+        compute_image_fingerprint(b"\xff\xd8\xff\xe0test-image").unwrap()
+    );
+    assert_ne!(
+        img_fp,
+        compute_image_fingerprint(b"\xff\xd8\xff\xe0other-image").unwrap()
+    );
+}
+
+#[tokio::test]
+async fn webhook_dedup_by_content_id_url_cross_channel_and_dm_reply() {
+    let messenger = Arc::new(RecordingMessenger::default());
+    let (app, repo, dispatcher, messenger) = make_test_app_with_messenger(messenger);
+
+    // 1. First webhook: reel with numeric reel_video_id + permalink + CDN URL.
+    let p1 = json!({
+        "object": "instagram",
+        "entry": [{
+            "messaging": [{
+                "sender": { "id": "ig_user_1" },
+                "message": {
+                    "mid": "m_first_1",
+                    "attachments": [{
+                        "type": "ig_reel",
+                        "payload": {
+                            "url": "https://lookaside.fbsbx.com/ig_messaging_cdn/?asset_id=111&sig=aaa",
+                            "permalink": "https://www.instagram.com/reel/AbC123XyZ/?igsh=first",
+                            "title": "極上バターチキンカレー",
+                            "reel_video_id": 777888999_u64
+                        }
+                    }]
+                }
+            }]
+        }]
+    });
+    let raw1 = serde_json::to_vec(&p1).unwrap();
+    let resp1 = app
+        .clone()
+        .oneshot(
+            Request::post("/api/webhook/instagram")
+                .header("content-type", "application/json")
+                .header("x-hub-signature-256", sign_body("test-app-secret", &raw1))
+                .body(Body::from(raw1))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    assert_eq!(
+        read_json(resp1).await,
+        json!({ "status": "accepted", "queued": 1 })
+    );
+    assert_eq!(dispatcher.jobs.lock().unwrap().len(), 1);
+    let first_id = dispatcher.jobs.lock().unwrap()[0].recipe_id;
+
+    // 2. Same mid redelivery -> silently skipped, NO duplicate DM reply.
+    let raw1_again = serde_json::to_vec(&p1).unwrap();
+    let resp_mid_dup = app
+        .clone()
+        .oneshot(
+            Request::post("/api/webhook/instagram")
+                .header("content-type", "application/json")
+                .header(
+                    "x-hub-signature-256",
+                    sign_body("test-app-secret", &raw1_again),
+                )
+                .body(Body::from(raw1_again))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_mid_dup.status(), StatusCode::OK);
+    assert_eq!(
+        read_json(resp_mid_dup).await,
+        json!({ "status": "accepted", "queued": 0 })
+    );
+    assert!(messenger.duplicate_replies.lock().unwrap().is_empty());
+
+    // 3. Different mid, string reel_video_id + different CDN URL (no permalink) -> blocked by content_id + DM reply sent.
+    let p2 = json!({
+        "object": "instagram",
+        "entry": [{
+            "messaging": [{
+                "sender": { "id": "ig_user_1" },
+                "message": {
+                    "mid": "m_second_2",
+                    "attachments": [{
+                        "type": "ig_reel",
+                        "payload": {
+                            "url": "https://lookaside.fbsbx.com/ig_messaging_cdn/?asset_id=222&sig=bbb",
+                            "title": "極上バターチキンカレー",
+                            "reel_video_id": "777888999"
+                        }
+                    }]
+                }
+            }]
+        }]
+    });
+    let raw2 = serde_json::to_vec(&p2).unwrap();
+    let resp2 = app
+        .clone()
+        .oneshot(
+            Request::post("/api/webhook/instagram")
+                .header("content-type", "application/json")
+                .header("x-hub-signature-256", sign_body("test-app-secret", &raw2))
+                .body(Body::from(raw2))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    assert_eq!(
+        read_json(resp2).await,
+        json!({ "status": "accepted", "queued": 0, "skipped_duplicates": 1 })
+    );
+    assert_eq!(dispatcher.jobs.lock().unwrap().len(), 1);
+    {
+        let dup_replies = messenger.duplicate_replies.lock().unwrap();
+        assert_eq!(dup_replies.len(), 1);
+        assert_eq!(dup_replies[0].0, "ig_user_1");
+        assert_eq!(dup_replies[0].1, "極上バターチキンカレー");
+        assert_eq!(
+            dup_replies[0].2,
+            format!("http://localhost:5173/#/recipes/{first_id}")
+        );
+    }
+
+    // 4. Cross-channel: plain text DM with only `/p/` URL variant (no reel_video_id) -> blocked by normalized_source_url.
+    let p3 = json!({
+        "object": "instagram",
+        "entry": [{
+            "messaging": [{
+                "sender": { "id": "ig_user_1" },
+                "message": {
+                    "mid": "m_third_3",
+                    "text": "これまた作ろう https://instagram.com/p/AbC123XyZ?utm_source=ig_web_copy_link"
+                }
+            }]
+        }]
+    });
+    let raw3 = serde_json::to_vec(&p3).unwrap();
+    let resp3 = app
+        .clone()
+        .oneshot(
+            Request::post("/api/webhook/instagram")
+                .header("content-type", "application/json")
+                .header("x-hub-signature-256", sign_body("test-app-secret", &raw3))
+                .body(Body::from(raw3))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp3.status(), StatusCode::OK);
+    assert_eq!(
+        read_json(resp3).await,
+        json!({ "status": "accepted", "queued": 0, "skipped_duplicates": 1 })
+    );
+    assert_eq!(dispatcher.jobs.lock().unwrap().len(), 1);
+    assert_eq!(messenger.duplicate_replies.lock().unwrap().len(), 2);
+
+    // 5. Cross-channel manual Web ingest with same shortcode URL -> 200 OK + X-Recipe-Duplicate: true, no job dispatched.
+    let resp_web = app
+        .clone()
+        .oneshot(
+            Request::post("/api/recipes/ingest")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "source_url": "https://m.instagram.com/chef_x/reels/AbC123XyZ/?igsh=zzz"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_web.status(), StatusCode::OK);
+    assert_eq!(
+        resp_web
+            .headers()
+            .get("x-recipe-duplicate")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    let body_web = read_json(resp_web).await;
+    assert_eq!(body_web["id"], first_id.to_string());
+    // Internal dedup fields must never be exposed in API responses.
+    assert!(body_web.get("source_content_id").is_none());
+    assert!(body_web.get("normalized_source_url").is_none());
+    assert!(body_web.get("source_fingerprint").is_none());
+    assert_eq!(dispatcher.jobs.lock().unwrap().len(), 1);
+    assert_eq!(
+        repo.list("default", &RecipeFilter::default())
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 6. Post with `ig_post_media_id` (numeric/string) also deduplicates.
+    let post1 = json!({
+        "object": "instagram",
+        "entry": [{
+            "messaging": [{
+                "sender": { "id": "ig_user_1" },
+                "message": {
+                    "mid": "m_post_1",
+                    "attachments": [{
+                        "type": "ig_post",
+                        "payload": {
+                            "url": "https://scontent.cdninstagram.com/v/photo1.jpg?oh=1",
+                            "title": "角煮レシピ",
+                            "ig_post_media_id": 555000111_u64
+                        }
+                    }]
+                }
+            }]
+        }]
+    });
+    let raw_post1 = serde_json::to_vec(&post1).unwrap();
+    let r_p1 = app
+        .clone()
+        .oneshot(
+            Request::post("/api/webhook/instagram")
+                .header("content-type", "application/json")
+                .header(
+                    "x-hub-signature-256",
+                    sign_body("test-app-secret", &raw_post1),
+                )
+                .body(Body::from(raw_post1))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_p1.status(), StatusCode::OK);
+    assert_eq!(
+        read_json(r_p1).await,
+        json!({ "status": "accepted", "queued": 1 })
+    );
+
+    let post2 = json!({
+        "object": "instagram",
+        "entry": [{
+            "messaging": [{
+                "sender": { "id": "ig_user_1" },
+                "message": {
+                    "mid": "m_post_2",
+                    "attachments": [{
+                        "type": "ig_post",
+                        "payload": {
+                            "url": "https://scontent.cdninstagram.com/v/photo2.jpg?oh=2",
+                            "title": "角煮レシピ",
+                            "ig_post_media_id": "555000111"
+                        }
+                    }]
+                }
+            }]
+        }]
+    });
+    let raw_post2 = serde_json::to_vec(&post2).unwrap();
+    let r_p2 = app
+        .oneshot(
+            Request::post("/api/webhook/instagram")
+                .header("content-type", "application/json")
+                .header(
+                    "x-hub-signature-256",
+                    sign_body("test-app-secret", &raw_post2),
+                )
+                .body(Body::from(raw_post2))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_p2.status(), StatusCode::OK);
+    assert_eq!(
+        read_json(r_p2).await,
+        json!({ "status": "accepted", "queued": 0, "skipped_duplicates": 1 })
+    );
+    assert_eq!(dispatcher.jobs.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn webhook_duplicate_dm_failure_still_returns_200_ok() {
+    let messenger = Arc::new(RecordingMessenger {
+        fail_duplicate: true,
+        ..RecordingMessenger::default()
+    });
+    let (app, _, dispatcher, messenger) = make_test_app_with_messenger(messenger);
+
+    for (idx, mid) in ["m_dm_err_1", "m_dm_err_2"].iter().enumerate() {
+        let payload = json!({
+            "object": "instagram",
+            "entry": [{
+                "messaging": [{
+                    "sender": { "id": "ig_user_err" },
+                    "message": {
+                        "mid": mid,
+                        "text": "https://www.instagram.com/reel/DMERR123/"
+                    }
+                }]
+            }]
+        });
+        let raw = serde_json::to_vec(&payload).unwrap();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/webhook/instagram")
+                    .header("content-type", "application/json")
+                    .header("x-hub-signature-256", sign_body("test-app-secret", &raw))
+                    .body(Body::from(raw))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        if idx == 0 {
+            assert_eq!(
+                read_json(resp).await,
+                json!({ "status": "accepted", "queued": 1 })
+            );
+        } else {
+            assert_eq!(
+                read_json(resp).await,
+                json!({ "status": "accepted", "queued": 0, "skipped_duplicates": 1 })
+            );
+        }
+    }
+    assert_eq!(dispatcher.jobs.lock().unwrap().len(), 1);
+    assert_eq!(messenger.duplicate_replies.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn manual_ingest_dedup_caption_image_failed_retry_owner_isolation_legacy_and_cors() {
+    let (app, repo, dispatcher) = make_test_app();
+
+    // 1. CORS exposes X-Recipe-Duplicate header.
+    let cors_resp = app
+        .clone()
+        .oneshot(
+            Request::get("/healthz")
+                .header("origin", "http://localhost:5173")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let exposed = cors_resp
+        .headers()
+        .get("access-control-expose-headers")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    assert!(
+        exposed.contains("x-recipe-duplicate"),
+        "expected x-recipe-duplicate in access-control-expose-headers, got: {exposed}"
+    );
+
+    // 2. Long caption fallback dedup absorbs whitespace/newline variations.
+    let cap_a = "鶏もも肉300g・醤油大さじ2・みりん大さじ2・酒大さじ2で漬け込んで焼く照り焼きチキン";
+    let cap_b =
+        "  鶏もも肉300g・醤油大さじ2・みりん大さじ2・酒大さじ2で漬け込んで焼く照り焼きチキン \n ";
+    let resp_cap1 = app
+        .clone()
+        .oneshot(
+            Request::post("/api/recipes/ingest")
+                .header("content-type", "application/json")
+                .header("x-owner-id", "alice")
+                .body(Body::from(
+                    json!({ "caption": cap_a, "source_author": "@ChefA" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_cap1.status(), StatusCode::ACCEPTED);
+    assert!(resp_cap1.headers().get("x-recipe-duplicate").is_none());
+    let cap1_body = read_json(resp_cap1).await;
+    let cap1_id = cap1_body["id"].as_str().unwrap().to_string();
+
+    let resp_cap2 = app
+        .clone()
+        .oneshot(
+            Request::post("/api/recipes/ingest")
+                .header("content-type", "application/json")
+                .header("x-owner-id", "alice")
+                .body(Body::from(
+                    json!({ "caption": cap_b, "source_author": "chefa" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_cap2.status(), StatusCode::OK);
+    assert_eq!(
+        resp_cap2
+            .headers()
+            .get("x-recipe-duplicate")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    assert_eq!(read_json(resp_cap2).await["id"], cap1_id);
+
+    // 3. Different owner_id is NOT blocked by alice's recipe.
+    let resp_bob = app
+        .clone()
+        .oneshot(
+            Request::post("/api/recipes/ingest")
+                .header("content-type", "application/json")
+                .header("x-owner-id", "bob")
+                .body(Body::from(
+                    json!({ "caption": cap_a, "source_author": "@ChefA" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_bob.status(), StatusCode::ACCEPTED);
+    assert_ne!(read_json(resp_bob).await["id"], cap1_id);
+
+    // 4. Short caption must NOT falsely trigger deduplication.
+    let r_short1 = app
+        .clone()
+        .oneshot(
+            Request::post("/api/recipes/ingest")
+                .header("content-type", "application/json")
+                .header("x-owner-id", "alice")
+                .body(Body::from(json!({ "caption": "唐揚げレシピ" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_short1.status(), StatusCode::ACCEPTED);
+    let r_short2 = app
+        .clone()
+        .oneshot(
+            Request::post("/api/recipes/ingest")
+                .header("content-type", "application/json")
+                .header("x-owner-id", "alice")
+                .body(Body::from(json!({ "caption": "唐揚げレシピ" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_short2.status(), StatusCode::ACCEPTED);
+
+    // 5. Image-only manual ingest deduplicates by decoded image bytes SHA-256.
+    let img_b64 = BASE64_STANDARD.encode(b"\xff\xd8\xff\xe0dummy-jpeg-bytes-12345");
+    let r_img1 = app
+        .clone()
+        .oneshot(
+            Request::post("/api/recipes/ingest")
+                .header("content-type", "application/json")
+                .header("x-owner-id", "alice")
+                .body(Body::from(
+                    json!({ "image_base64": img_b64, "image_mime_type": "image/jpeg" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_img1.status(), StatusCode::ACCEPTED);
+    let img1_id = read_json(r_img1).await["id"].as_str().unwrap().to_string();
+
+    // Same bytes wrapped in a data URL with whitespace must still deduplicate.
+    let r_img2 = app
+        .clone()
+        .oneshot(
+            Request::post("/api/recipes/ingest")
+                .header("content-type", "application/json")
+                .header("x-owner-id", "alice")
+                .body(Body::from(
+                    json!({ "image_base64": format!("data:image/jpeg;base64,{img_b64}") })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_img2.status(), StatusCode::OK);
+    assert_eq!(
+        r_img2
+            .headers()
+            .get("x-recipe-duplicate")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    assert_eq!(read_json(r_img2).await["id"], img1_id);
+
+    // 6. Failed recipe does NOT block retry!
+    let failed_url = "https://www.instagram.com/reel/RETRY999/";
+    let r_fail1 = app
+        .clone()
+        .oneshot(
+            Request::post("/api/recipes/ingest")
+                .header("content-type", "application/json")
+                .header("x-owner-id", "alice")
+                .body(Body::from(json!({ "source_url": failed_url }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_fail1.status(), StatusCode::ACCEPTED);
+    let fail1_id = Uuid::parse_str(read_json(r_fail1).await["id"].as_str().unwrap()).unwrap();
+    repo.mark_failed("alice", fail1_id, "Gemini timeout".to_string())
+        .await
+        .unwrap();
+
+    let r_retry = app
+        .clone()
+        .oneshot(
+            Request::post("/api/recipes/ingest")
+                .header("content-type", "application/json")
+                .header("x-owner-id", "alice")
+                .body(Body::from(
+                    json!({ "source_url": "https://instagram.com/p/RETRY999?igsh=retry" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_retry.status(), StatusCode::ACCEPTED);
+    let retry_id = read_json(r_retry).await["id"].as_str().unwrap().to_string();
+    assert_ne!(retry_id, fail1_id.to_string());
+
+    // 7. Legacy record (new dedup columns NULL, only raw source_url populated) still blocks duplicates.
+    let mut legacy = Recipe::new_processing(
+        "alice",
+        "レガシー登録レシピ",
+        Some("https://www.instagram.com/reel/LEGACY777/?igsh=oldtoken".to_string()),
+        None,
+    );
+    legacy.status = RecipeStatus::Ready;
+    // Intentionally leave source_content_id / normalized_source_url / source_fingerprint as None.
+    let legacy = repo.create(legacy).await.unwrap();
+
+    let r_legacy_dup = app
+        .clone()
+        .oneshot(
+            Request::post("/api/recipes/ingest")
+                .header("content-type", "application/json")
+                .header("x-owner-id", "alice")
+                .body(Body::from(
+                    json!({ "source_url": "https://m.instagram.com/p/LEGACY777/" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_legacy_dup.status(), StatusCode::OK);
+    assert_eq!(
+        r_legacy_dup
+            .headers()
+            .get("x-recipe-duplicate")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    assert_eq!(read_json(r_legacy_dup).await["id"], legacy.id.to_string());
+
+    // Total dispatched jobs: cap1 (1) + bob (1) + short1 (1) + short2 (1) + img1 (1) + fail1 (1) + retry (1) = 7.
+    assert_eq!(dispatcher.jobs.lock().unwrap().len(), 7);
+}
+
+#[tokio::test]
+async fn postgres_dedup_constraints_concurrency_failed_retry_and_legacy_fallback_if_configured() {
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        return;
+    };
+    let database_url = database_url.trim();
+    if database_url.is_empty() {
+        return;
+    }
+
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(10)
+        .acquire_timeout(Duration::from_secs(10))
+        .connect(database_url)
+        .await
+        .expect("failed to connect to TEST_DATABASE_URL");
+
+    let pg_repo = Arc::new(magician_backend::repository::PgRecipeRepository::new(
+        pool.clone(),
+    ));
+    pg_repo
+        .run_migrations()
+        .await
+        .expect("failed to run migrations against TEST_DATABASE_URL");
+
+    let owner_a = format!("pg-dedup-a-{}", Uuid::new_v4());
+    let owner_b = format!("pg-dedup-b-{}", Uuid::new_v4());
+
+    // 1. Partial unique indexes enforce uniqueness for active recipes and exclude failed recipes.
+    let keys = magician_backend::dedup::SourceDedupKeys {
+        source_content_id: Some("ig:reel:pg_9001".to_string()),
+        normalized_source_url: Some("https://www.instagram.com/p/PG9001/".to_string()),
+        source_fingerprint: None,
+    };
+    let r1 = pg_repo
+        .create(
+            Recipe::new_processing(
+                &owner_a,
+                "PG重複検証1",
+                Some("https://www.instagram.com/reel/PG9001/".to_string()),
+                None,
+            )
+            .with_dedup_keys(keys.clone()),
+        )
+        .await
+        .expect("initial create should succeed");
+
+    // Direct duplicate insert hits DB partial unique constraint -> RepoError::DuplicateRecipe.
+    let dup_insert = pg_repo
+        .create(
+            Recipe::new_processing(
+                &owner_a,
+                "PG重複検証2",
+                Some("https://www.instagram.com/reel/PG9001/".to_string()),
+                None,
+            )
+            .with_dedup_keys(keys.clone()),
+        )
+        .await;
+    assert!(
+        matches!(dup_insert, Err(RepoError::DuplicateRecipe)),
+        "expected DuplicateRecipe, got {dup_insert:?}"
+    );
+
+    // Different owner can insert the exact same dedup keys.
+    let r_other = pg_repo
+        .create(
+            Recipe::new_processing(
+                &owner_b,
+                "別オーナーPG",
+                Some("https://www.instagram.com/reel/PG9001/".to_string()),
+                None,
+            )
+            .with_dedup_keys(keys.clone()),
+        )
+        .await
+        .expect("different owner must not be blocked");
+
+    // Marking owner_a's recipe as failed allows retrying the same content_id & URL.
+    pg_repo
+        .mark_failed(&owner_a, r1.id, "upstream error".to_string())
+        .await
+        .unwrap();
+    let r1_retry = pg_repo
+        .create(
+            Recipe::new_processing(
+                &owner_a,
+                "PG再送成功",
+                Some("https://www.instagram.com/reel/PG9001/".to_string()),
+                None,
+            )
+            .with_dedup_keys(keys.clone()),
+        )
+        .await
+        .expect("retry after failed must succeed under partial unique index");
+    assert_ne!(r1_retry.id, r1.id);
+
+    // 2. Legacy pre-migration row (new columns NULL, raw source_url populated) is matched via fallback.
+    let legacy_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO recipes (id, owner_id, title, source_url, status) VALUES ($1, $2, $3, $4, 'ready')",
+    )
+    .bind(legacy_id)
+    .bind(&owner_a)
+    .bind("既存レガシー行")
+    .bind("https://www.instagram.com/reel/LegacyPgCase/?igsh=legacy")
+    .execute(&pool)
+    .await
+    .expect("insert legacy row");
+
+    let legacy_lookup = pg_repo
+        .find_active_duplicate(
+            &owner_a,
+            &magician_backend::dedup::SourceDedupKeys {
+                source_content_id: None,
+                normalized_source_url: Some(
+                    "https://www.instagram.com/p/LegacyPgCase/".to_string(),
+                ),
+                source_fingerprint: None,
+            },
+        )
+        .await
+        .expect("legacy lookup must succeed");
+    assert_eq!(legacy_lookup.as_ref().map(|r| r.id), Some(legacy_id));
+
+    // 3. Concurrent duplicate ingest requests against real Postgres create only 1 row and dispatch 1 job.
+    let dispatcher = Arc::new(RecordingDispatcher::default());
+    let app = build_router(AppState {
+        repo: pg_repo.clone(),
+        dispatcher: dispatcher.clone(),
+        messenger: Arc::new(RecordingMessenger::default()),
+        config: Arc::new(AppConfig {
+            default_owner_id: owner_a.clone(),
+            ..AppConfig::default()
+        }),
+    });
+
+    let race_url = format!(
+        "https://www.instagram.com/reel/Race{}/",
+        Uuid::new_v4().simple()
+    );
+    let mut handles = Vec::new();
+    for _ in 0..5 {
+        let app_clone = app.clone();
+        let owner_clone = owner_a.clone();
+        let url_clone = race_url.clone();
+        handles.push(tokio::spawn(async move {
+            let resp = app_clone
+                .oneshot(
+                    Request::post("/api/recipes/ingest")
+                        .header("content-type", "application/json")
+                        .header("x-owner-id", owner_clone)
+                        .body(Body::from(json!({ "source_url": url_clone }).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let is_dup = resp
+                .headers()
+                .get("x-recipe-duplicate")
+                .and_then(|v| v.to_str().ok())
+                == Some("true");
+            let body = read_json(resp).await;
+            (status, is_dup, body["id"].as_str().unwrap().to_string())
+        }));
+    }
+
+    let mut accepted_count = 0;
+    let mut duplicate_count = 0;
+    let mut returned_ids = Vec::new();
+    for h in handles {
+        let (status, is_dup, id) = h.await.unwrap();
+        if status == StatusCode::ACCEPTED {
+            assert!(!is_dup);
+            accepted_count += 1;
+        } else {
+            assert_eq!(status, StatusCode::OK);
+            assert!(is_dup);
+            duplicate_count += 1;
+        }
+        returned_ids.push(id);
+    }
+    assert_eq!(
+        accepted_count, 1,
+        "exactly one concurrent request should create the recipe"
+    );
+    assert_eq!(
+        duplicate_count, 4,
+        "remaining concurrent requests should return 200 duplicate"
+    );
+    assert!(
+        returned_ids.iter().all(|id| id == &returned_ids[0]),
+        "all concurrent requests must converge on the same recipe id: {returned_ids:?}"
+    );
+    assert_eq!(dispatcher.jobs.lock().unwrap().len(), 1);
+
+    // Clean up test rows.
+    let race_id = Uuid::parse_str(&returned_ids[0]).unwrap();
+    for (owner, id) in [
+        (&owner_a, r1.id),
+        (&owner_a, r1_retry.id),
+        (&owner_a, legacy_id),
+        (&owner_a, race_id),
+        (&owner_b, r_other.id),
+    ] {
+        assert!(pg_repo.delete(owner, id).await.unwrap());
+    }
+
+    // 4. source_fingerprint partial unique constraint + concurrent same-mid webhook redelivery race.
+    let fp_keys = magician_backend::dedup::SourceDedupKeys {
+        source_content_id: None,
+        normalized_source_url: None,
+        source_fingerprint: Some(format!("caption:{}", Uuid::new_v4().simple())),
+    };
+    let fp_r1 = pg_repo
+        .create(
+            Recipe::new_processing(&owner_a, "PG FP 1", None, None)
+                .with_dedup_keys(fp_keys.clone()),
+        )
+        .await
+        .expect("initial fingerprint insert should succeed");
+    let fp_dup = pg_repo
+        .create(Recipe::new_processing(&owner_a, "PG FP 2", None, None).with_dedup_keys(fp_keys))
+        .await;
+    assert!(matches!(fp_dup, Err(RepoError::DuplicateRecipe)));
+
+    // Concurrent same-mid webhook deliveries against real Postgres must NOT send a duplicate DM.
+    let wh_dispatcher = Arc::new(RecordingDispatcher::default());
+    let wh_messenger = Arc::new(RecordingMessenger::default());
+    let wh_app = build_router(AppState {
+        repo: pg_repo.clone(),
+        dispatcher: wh_dispatcher.clone(),
+        messenger: wh_messenger.clone(),
+        config: Arc::new(AppConfig {
+            instagram_app_secret: Some("pg-wh-secret".to_string()),
+            instagram_owner_id: Some(owner_a.clone()),
+            ..AppConfig::default()
+        }),
+    });
+    let same_mid = format!("m_pg_race_{}", Uuid::new_v4().simple());
+    let same_sc = format!("PgRace{}", Uuid::new_v4().simple());
+    let wh_payload = serde_json::to_vec(&json!({
+        "object": "instagram",
+        "entry": [{
+            "messaging": [{
+                "sender": { "id": "ig_pg_race_user" },
+                "message": {
+                    "mid": same_mid,
+                    "attachments": [{
+                        "type": "ig_reel",
+                        "payload": {
+                            "url": "https://lookaside.fbsbx.com/ig_messaging_cdn/pg.mp4",
+                            "permalink": format!("https://www.instagram.com/reel/{same_sc}/"),
+                            "title": "同時midレース検証",
+                            "reel_video_id": format!("99{}", Uuid::new_v4().as_u128() % 1_000_000_000)
+                        }
+                    }]
+                }
+            }]
+        }]
+    }))
+    .unwrap();
+    let wh_sig = sign_body("pg-wh-secret", &wh_payload);
+
+    let mut wh_handles = Vec::new();
+    for _ in 0..5 {
+        let app_c = wh_app.clone();
+        let body_c = wh_payload.clone();
+        let sig_c = wh_sig.clone();
+        wh_handles.push(tokio::spawn(async move {
+            let resp = app_c
+                .oneshot(
+                    Request::post("/api/webhook/instagram")
+                        .header("content-type", "application/json")
+                        .header("x-hub-signature-256", sig_c)
+                        .body(Body::from(body_c))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            read_json(resp).await
+        }));
+    }
+    let mut wh_queued_total = 0_u64;
+    for h in wh_handles {
+        let body = h.await.unwrap();
+        wh_queued_total += body["queued"].as_u64().unwrap_or(0);
+        assert!(
+            body.get("skipped_duplicates").is_none(),
+            "same-mid redelivery race must never be counted as content duplicate: {body}"
+        );
+    }
+    assert_eq!(wh_queued_total, 1);
+    assert_eq!(wh_dispatcher.jobs.lock().unwrap().len(), 1);
+    assert!(
+        wh_messenger.duplicate_replies.lock().unwrap().is_empty(),
+        "same-mid concurrent race must NEVER send a duplicate DM reply"
+    );
+
+    let wh_created_id = wh_dispatcher.jobs.lock().unwrap()[0].recipe_id;
+    assert!(pg_repo.delete(&owner_a, fp_r1.id).await.unwrap());
+    assert!(pg_repo.delete(&owner_a, wh_created_id).await.unwrap());
+}
+
+#[tokio::test]
+async fn dedup_edge_cases_audio_urls_zero_ids_reverse_cross_channel_delete_and_meta_dm() {
+    use magician_backend::dedup::{extract_instagram_content_id, normalize_source_url};
+    use magician_backend::instagram::MetaInstagramMessenger;
+
+    // 1. `/reels/audio/<id>/` must NOT collapse to `/p/audio/`.
+    let audio1 = normalize_source_url("https://www.instagram.com/reels/audio/1111111/");
+    let audio2 = normalize_source_url("https://www.instagram.com/reels/audio/2222222/");
+    assert_ne!(audio1, audio2);
+    assert_ne!(
+        audio1,
+        Some("https://www.instagram.com/p/audio/".to_string())
+    );
+
+    // Non-CDN lookalike domain must NOT be falsely dropped as CDN.
+    assert_eq!(
+        normalize_source_url("https://mycdninstagram.com/recipes/1/"),
+        Some("https://mycdninstagram.com/recipes/1".to_string())
+    );
+
+    // Zero / negative IDs are rejected.
+    assert_eq!(extract_instagram_content_id(Some(&json!(0)), None), None);
+    assert_eq!(extract_instagram_content_id(Some(&json!(-5)), None), None);
+    assert_eq!(extract_instagram_content_id(Some(&json!("0")), None), None);
+    assert_eq!(
+        extract_instagram_content_id(Some(&json!("-42")), None),
+        None
+    );
+
+    // 2. Standalone URL in manual ingest caption + DELETE allows re-ingest + failed legacy row does not block.
+    let messenger = Arc::new(RecordingMessenger::default());
+    let (app, repo, dispatcher, messenger) = make_test_app_with_messenger(messenger);
+
+    // Seed a failed legacy row (new dedup columns NULL) -> must NOT block new submission.
+    let mut failed_legacy = Recipe::new_processing(
+        "default",
+        "失敗レガシー",
+        Some("https://www.instagram.com/reel/FailedLegacy1/?igsh=old".to_string()),
+        None,
+    );
+    failed_legacy.status = RecipeStatus::Failed;
+    let _ = repo.create(failed_legacy).await.unwrap();
+
+    // First manual ingest using standalone URL inside `caption` field.
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::post("/api/recipes/ingest")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "caption": "https://www.instagram.com/reel/FailedLegacy1/?utm_source=ig" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::ACCEPTED);
+    let r1_id = read_json(r1).await["id"].as_str().unwrap().to_string();
+
+    // Reverse cross-channel: Instagram Webhook with same URL in a mixed batch (1 duplicate + 1 new).
+    let batch_payload = json!({
+        "object": "instagram",
+        "entry": [{
+            "messaging": [
+                {
+                    "sender": { "id": "ig_cross_user" },
+                    "message": {
+                        "mid": "m_cross_dup",
+                        "text": "https://instagram.com/p/FailedLegacy1/"
+                    }
+                },
+                {
+                    "sender": { "id": "ig_cross_user" },
+                    "message": {
+                        "mid": "m_cross_new",
+                        "text": "https://www.instagram.com/reel/BrandNew999/"
+                    }
+                }
+            ]
+        }]
+    });
+    let batch_raw = serde_json::to_vec(&batch_payload).unwrap();
+    let r_batch = app
+        .clone()
+        .oneshot(
+            Request::post("/api/webhook/instagram")
+                .header("content-type", "application/json")
+                .header(
+                    "x-hub-signature-256",
+                    sign_body("test-app-secret", &batch_raw),
+                )
+                .body(Body::from(batch_raw))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_batch.status(), StatusCode::OK);
+    assert_eq!(
+        read_json(r_batch).await,
+        json!({ "status": "accepted", "queued": 1, "skipped_duplicates": 1 })
+    );
+    assert_eq!(messenger.duplicate_replies.lock().unwrap().len(), 1);
+    assert_eq!(
+        messenger.duplicate_replies.lock().unwrap()[0].2,
+        format!("http://localhost:5173/#/recipes/{r1_id}")
+    );
+
+    // Webhook retry after failed recipe succeeds with a new mid.
+    let new_recipe_id = dispatcher.jobs.lock().unwrap()[1].recipe_id;
+    repo.mark_failed("default", new_recipe_id, "failed once".to_string())
+        .await
+        .unwrap();
+    let retry_wh = serde_json::to_vec(&json!({
+        "object": "instagram",
+        "entry": [{
+            "messaging": [{
+                "sender": { "id": "ig_cross_user" },
+                "message": {
+                    "mid": "m_cross_retry",
+                    "text": "https://www.instagram.com/p/BrandNew999/"
+                }
+            }]
+        }]
+    }))
+    .unwrap();
+    let r_wh_retry = app
+        .clone()
+        .oneshot(
+            Request::post("/api/webhook/instagram")
+                .header("content-type", "application/json")
+                .header(
+                    "x-hub-signature-256",
+                    sign_body("test-app-secret", &retry_wh),
+                )
+                .body(Body::from(retry_wh))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_wh_retry.status(), StatusCode::OK);
+    assert_eq!(
+        read_json(r_wh_retry).await,
+        json!({ "status": "accepted", "queued": 1 })
+    );
+
+    // DELETE removes active recipe and allows re-ingest of the same URL.
+    let del_resp = app
+        .clone()
+        .oneshot(
+            Request::delete(format!("/api/recipes/{r1_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
+
+    let reingest_resp = app
+        .oneshot(
+            Request::post("/api/recipes/ingest")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "source_url": "https://www.instagram.com/reel/FailedLegacy1/" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reingest_resp.status(), StatusCode::ACCEPTED);
+
+    // 3. Verify MetaInstagramMessenger::send_duplicate_recipe_reply HTTP payload and auth header.
+    let captured_dm: Arc<Mutex<Option<(String, Value)>>> = Arc::new(Mutex::new(None));
+    let captured_clone = Arc::clone(&captured_dm);
+    let mock_graph = axum::Router::new().route(
+        "/me/messages",
+        axum::routing::post(
+            move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| {
+                let captured = Arc::clone(&captured_clone);
+                async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
+                    *captured.lock().unwrap() = Some((auth, body));
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({ "message_id": "mid_ok" })),
+                    )
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_graph).await;
+    });
+
+    let meta_messenger = MetaInstagramMessenger::new(
+        reqwest::Client::new(),
+        "test-ig-access-token".to_string(),
+        format!("http://{addr}"),
+    );
+    meta_messenger
+        .send_duplicate_recipe_reply(
+            "ig_rcpt_1",
+            "特製カレー",
+            "https://app.example/#/recipes/123",
+        )
+        .await
+        .expect("Meta duplicate DM request should succeed");
+    server.abort();
+
+    let (auth, body) = captured_dm
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("DM request captured");
+    assert_eq!(auth, "Bearer test-ig-access-token");
+    assert_eq!(body["recipient"]["id"], "ig_rcpt_1");
+    let text = body["message"]["text"].as_str().unwrap();
+    assert!(text.contains("すでにレシピ登録済み"));
+    assert!(text.contains("特製カレー"));
+    assert!(text.contains("https://app.example/#/recipes/123"));
 }

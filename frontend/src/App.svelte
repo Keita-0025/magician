@@ -187,7 +187,9 @@
       onSubmit={(payload) => recipeStore.submitIngest(payload)}
       onCreated={(recipe) => {
         ingestOpen = false;
-        recipeStore.navigateToRecipe(recipe.id);
+        if (!recipeStore.isLocked && recipeStore.selectedRecipeId !== recipe.id) {
+          recipeStore.navigateToRecipe(recipe.id);
+        }
       }}
     />
   {/if}

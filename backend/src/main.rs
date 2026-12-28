@@ -84,7 +84,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ai,
         media_fetcher,
         thumbnail_extractor,
-        messenger,
+        Arc::clone(&messenger),
         config.app_base_url.clone(),
     ));
 
@@ -96,6 +96,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = AppState {
         repo,
         dispatcher: Arc::clone(&dispatcher) as Arc<dyn magician_backend::pipeline::JobDispatcher>,
+        messenger,
         config: Arc::clone(&config),
     };
 

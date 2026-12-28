@@ -133,12 +133,17 @@ function parseRetryAfterSeconds(headerValue: string | null): number | null {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
-async function requestJson<T>(
+export interface IngestRecipeResult {
+  recipe: Recipe;
+  duplicate: boolean;
+}
+
+async function requestJsonWithResponse<T>(
   path: string,
   init: RequestInit = {},
   timeoutMs = 8000,
   options: { includeAuth?: boolean } = {},
-): Promise<T> {
+): Promise<{ data: T; response: Response }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -165,7 +170,7 @@ async function requestJson<T>(
     }
 
     if (response.status === 204) {
-      return undefined as T;
+      return { data: undefined as T, response };
     }
 
     const contentType = response.headers.get('content-type') ?? '';
@@ -173,10 +178,20 @@ async function requestJson<T>(
       throw new ApiError('Unexpected non-JSON response from API', response.status);
     }
 
-    return (await response.json()) as T;
+    return { data: (await response.json()) as T, response };
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function requestJson<T>(
+  path: string,
+  init: RequestInit = {},
+  timeoutMs = 8000,
+  options: { includeAuth?: boolean } = {},
+): Promise<T> {
+  const { data } = await requestJsonWithResponse<T>(path, init, timeoutMs, options);
+  return data;
 }
 
 export async function fetchAuthStatus(): Promise<AuthStatusResponse> {
@@ -238,8 +253,8 @@ export async function fetchRecipe(id: string): Promise<Recipe> {
   );
 }
 
-export async function ingestRecipe(payload: IngestRecipeRequest): Promise<Recipe> {
-  return requestJson<Recipe>(
+export async function ingestRecipe(payload: IngestRecipeRequest): Promise<IngestRecipeResult> {
+  const { data, response } = await requestJsonWithResponse<Recipe>(
     '/api/recipes/ingest',
     {
       method: 'POST',
@@ -247,6 +262,11 @@ export async function ingestRecipe(payload: IngestRecipeRequest): Promise<Recipe
     },
     20000,
   );
+  const normalizedHeader = response.headers.get('x-recipe-duplicate')?.trim().toLowerCase();
+  const duplicate = normalizedHeader
+    ? normalizedHeader === 'true'
+    : response.status === 200;
+  return { recipe: data, duplicate };
 }
 
 export async function updateRecipe(

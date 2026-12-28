@@ -10,6 +10,7 @@ use thiserror::Error;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
+use crate::dedup::{normalize_source_url, SourceDedupKeys};
 use crate::domain::{
     validate_cover_image, ExtractedRecipe, Ingredient, Recipe, RecipeFilter, RecipePatch,
     RecipeStatus, RecipeStep, ValidationError,
@@ -23,6 +24,8 @@ pub enum RepoError {
     Conflict(String),
     #[error("duplicate source message id: {0}")]
     DuplicateSourceMessage(String),
+    #[error("duplicate active recipe")]
+    DuplicateRecipe,
     #[error("database error: {0}")]
     Database(#[from] sqlx::Error),
     #[error("migration error: {0}")]
@@ -40,6 +43,11 @@ pub trait RecipeRepository: Send + Sync {
         owner_id: &str,
         mid: &str,
     ) -> Result<Option<Uuid>, RepoError>;
+    async fn find_active_duplicate(
+        &self,
+        owner_id: &str,
+        keys: &SourceDedupKeys,
+    ) -> Result<Option<Recipe>, RepoError>;
     async fn list(&self, owner_id: &str, filter: &RecipeFilter) -> Result<Vec<Recipe>, RepoError>;
     async fn server_time(&self) -> Result<DateTime<Utc>, RepoError> {
         Ok(Utc::now())
@@ -76,6 +84,7 @@ pub trait RecipeRepository: Send + Sync {
 const SELECT_COLUMNS: &str = "\
     id, owner_id, title, summary, servings, cook_time_minutes, tags, \
     ingredients, steps, source_url, source_author, source_message_id, \
+    source_content_id, normalized_source_url, source_fingerprint, \
     cover_image, is_generated_recipe, is_favorite, memo, status, error_message, \
     created_at, updated_at";
 
@@ -131,6 +140,9 @@ fn row_to_recipe(row: &PgRow) -> Result<Recipe, RepoError> {
         source_url: row.try_get("source_url")?,
         source_author: row.try_get("source_author")?,
         source_message_id: row.try_get("source_message_id")?,
+        source_content_id: row.try_get("source_content_id")?,
+        normalized_source_url: row.try_get("normalized_source_url")?,
+        source_fingerprint: row.try_get("source_fingerprint")?,
         cover_image: row.try_get("cover_image")?,
         is_generated_recipe: row.try_get("is_generated_recipe")?,
         is_favorite: row.try_get("is_favorite")?,
@@ -156,11 +168,36 @@ fn escape_like(input: &str) -> String {
     out
 }
 
-fn is_unique_violation(err: &sqlx::Error) -> bool {
-    matches!(
-        err,
-        sqlx::Error::Database(db_err) if db_err.code().as_deref() == Some("23505")
-    )
+fn map_active_dedup_violation(err: &sqlx::Error) -> Option<RepoError> {
+    let sqlx::Error::Database(db_err) = err else {
+        return None;
+    };
+    if db_err.code().as_deref() != Some("23505") {
+        return None;
+    }
+    match db_err.constraint() {
+        Some(
+            "idx_recipes_owner_source_content_id_active"
+            | "idx_recipes_owner_normalized_source_url_active"
+            | "idx_recipes_owner_source_fingerprint_active",
+        ) => Some(RepoError::DuplicateRecipe),
+        _ => None,
+    }
+}
+
+fn map_unique_violation(err: &sqlx::Error, recipe: &Recipe) -> Option<RepoError> {
+    let sqlx::Error::Database(db_err) = err else {
+        return None;
+    };
+    if db_err.code().as_deref() != Some("23505") {
+        return None;
+    }
+    if db_err.constraint() == Some("idx_recipes_owner_source_mid") {
+        return Some(RepoError::DuplicateSourceMessage(
+            recipe.source_message_id.clone().unwrap_or_default(),
+        ));
+    }
+    map_active_dedup_violation(err)
 }
 
 #[async_trait]
@@ -176,12 +213,14 @@ impl RecipeRepository for PgRecipeRepository {
             "INSERT INTO recipes (
                 id, owner_id, title, summary, servings, cook_time_minutes, tags,
                 ingredients, steps, source_url, source_author, source_message_id,
+                source_content_id, normalized_source_url, source_fingerprint,
                 cover_image, is_generated_recipe, is_favorite, memo, status, error_message,
                 created_at, updated_at
             ) VALUES (
                 $1, $2, $3, $4, $5, $6, $7,
                 $8, $9, $10, $11, $12,
-                $13, $14, $15, $16, $17, $18,
+                $13, $14, $15,
+                $16, $17, $18, $19, $20, $21,
                 clock_timestamp(), clock_timestamp()
             ) RETURNING {SELECT_COLUMNS}"
         );
@@ -199,6 +238,9 @@ impl RecipeRepository for PgRecipeRepository {
             .bind(&recipe.source_url)
             .bind(&recipe.source_author)
             .bind(&recipe.source_message_id)
+            .bind(&recipe.source_content_id)
+            .bind(&recipe.normalized_source_url)
+            .bind(&recipe.source_fingerprint)
             .bind(&cover_image)
             .bind(recipe.is_generated_recipe)
             .bind(recipe.is_favorite)
@@ -208,12 +250,7 @@ impl RecipeRepository for PgRecipeRepository {
             .fetch_one(&self.pool)
             .await
             .map_err(|err| {
-                if is_unique_violation(&err) {
-                    if let Some(mid) = recipe.source_message_id.clone() {
-                        return RepoError::DuplicateSourceMessage(mid);
-                    }
-                }
-                RepoError::Database(err)
+                map_unique_violation(&err, &recipe).unwrap_or(RepoError::Database(err))
             })?;
 
         row_to_recipe(&row)
@@ -244,6 +281,80 @@ impl RecipeRepository for PgRecipeRepository {
         .await?;
 
         Ok(id)
+    }
+
+    async fn find_active_duplicate(
+        &self,
+        owner_id: &str,
+        keys: &SourceDedupKeys,
+    ) -> Result<Option<Recipe>, RepoError> {
+        if keys.is_empty() {
+            return Ok(None);
+        }
+
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(format!(
+            "SELECT {SELECT_COLUMNS} FROM recipes WHERE owner_id = "
+        ));
+        qb.push_bind(owner_id);
+        qb.push(" AND status <> 'failed' AND (");
+
+        let mut need_or = false;
+        if let Some(ref content_id) = keys.source_content_id {
+            qb.push("source_content_id = ");
+            qb.push_bind(content_id);
+            need_or = true;
+        }
+        if let Some(ref norm_url) = keys.normalized_source_url {
+            if need_or {
+                qb.push(" OR ");
+            }
+            qb.push("normalized_source_url = ");
+            qb.push_bind(norm_url);
+            need_or = true;
+        }
+        if let Some(ref fp) = keys.source_fingerprint {
+            if need_or {
+                qb.push(" OR ");
+            }
+            qb.push("source_fingerprint = ");
+            qb.push_bind(fp);
+        }
+        qb.push(") ORDER BY updated_at DESC, id DESC LIMIT 1");
+
+        if let Some(row) = qb.build().fetch_optional(&self.pool).await? {
+            return row_to_recipe(&row).map(Some);
+        }
+
+        // Legacy fallback: scan only lightweight (id, source_url) columns for pre-migration rows
+        // where `normalized_source_url` is NULL, then load the full recipe only on a match.
+        if let Some(ref target_norm_url) = keys.normalized_source_url {
+            let rows = sqlx::query(
+                "SELECT id, source_url FROM recipes \
+                 WHERE owner_id = $1 \
+                   AND status <> 'failed' \
+                   AND normalized_source_url IS NULL \
+                   AND source_url IS NOT NULL \
+                 ORDER BY updated_at DESC, id DESC",
+            )
+            .bind(owner_id)
+            .fetch_all(&self.pool)
+            .await?;
+            for row in rows {
+                let raw_url: Option<String> = row.try_get("source_url")?;
+                if raw_url.as_deref().and_then(normalize_source_url).as_deref()
+                    == Some(target_norm_url.as_str())
+                {
+                    let matched_id: Uuid = row.try_get("id")?;
+                    if let Some(matched) = self.get(owner_id, matched_id).await? {
+                        if matched.status != RecipeStatus::Failed {
+                            return Ok(Some(matched));
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(None)
     }
 
     async fn server_time(&self) -> Result<DateTime<Utc>, RepoError> {
@@ -344,7 +455,8 @@ impl RecipeRepository for PgRecipeRepository {
             .bind(status.as_str())
             .bind(&validated_cover)
             .fetch_optional(&self.pool)
-            .await?;
+            .await
+            .map_err(|err| map_active_dedup_violation(&err).unwrap_or(RepoError::Database(err)))?;
 
         row.as_ref().map(row_to_recipe).transpose()
     }
@@ -393,7 +505,8 @@ impl RecipeRepository for PgRecipeRepository {
             .bind(id)
             .bind(status.as_str())
             .fetch_optional(&self.pool)
-            .await?;
+            .await
+            .map_err(|err| map_active_dedup_violation(&err).unwrap_or(RepoError::Database(err)))?;
 
         row.as_ref().map(row_to_recipe).transpose()
     }
@@ -533,6 +646,34 @@ fn matches_query(recipe: &Recipe, q_lower: &str) -> bool {
     })
 }
 
+fn has_active_dedup_conflict(
+    records: &HashMap<Uuid, Recipe>,
+    candidate: &Recipe,
+    exclude_id: Option<Uuid>,
+) -> bool {
+    records.values().any(|existing| {
+        if exclude_id == Some(existing.id)
+            || existing.owner_id != candidate.owner_id
+            || existing.status == RecipeStatus::Failed
+        {
+            return false;
+        }
+        let same_content_id = candidate
+            .source_content_id
+            .as_deref()
+            .is_some_and(|cid| existing.source_content_id.as_deref() == Some(cid));
+        let same_norm_url = candidate
+            .normalized_source_url
+            .as_deref()
+            .is_some_and(|url| existing.normalized_source_url.as_deref() == Some(url));
+        let same_fp = candidate
+            .source_fingerprint
+            .as_deref()
+            .is_some_and(|fp| existing.source_fingerprint.as_deref() == Some(fp));
+        same_content_id || same_norm_url || same_fp
+    })
+}
+
 #[async_trait]
 impl RecipeRepository for InMemoryRecipeRepository {
     async fn create(&self, mut recipe: Recipe) -> Result<Recipe, RepoError> {
@@ -550,6 +691,10 @@ impl RecipeRepository for InMemoryRecipeRepository {
             }) {
                 return Err(RepoError::DuplicateSourceMessage(mid.clone()));
             }
+        }
+        if recipe.status != RecipeStatus::Failed && has_active_dedup_conflict(&guard, &recipe, None)
+        {
+            return Err(RepoError::DuplicateRecipe);
         }
         guard.insert(recipe.id, recipe.clone());
         Ok(recipe)
@@ -570,6 +715,58 @@ impl RecipeRepository for InMemoryRecipeRepository {
             .values()
             .find(|r| r.owner_id == owner_id && r.source_message_id.as_deref() == Some(mid))
             .map(|r| r.id))
+    }
+
+    async fn find_active_duplicate(
+        &self,
+        owner_id: &str,
+        keys: &SourceDedupKeys,
+    ) -> Result<Option<Recipe>, RepoError> {
+        if keys.is_empty() {
+            return Ok(None);
+        }
+
+        let guard = self.records.read().await;
+        let mut active: Vec<&Recipe> = guard
+            .values()
+            .filter(|r| r.owner_id == owner_id && r.status != RecipeStatus::Failed)
+            .collect();
+        active.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+
+        if let Some(found) = active.iter().find(|r| {
+            keys.source_content_id
+                .as_deref()
+                .is_some_and(|cid| r.source_content_id.as_deref() == Some(cid))
+                || keys
+                    .normalized_source_url
+                    .as_deref()
+                    .is_some_and(|url| r.normalized_source_url.as_deref() == Some(url))
+                || keys
+                    .source_fingerprint
+                    .as_deref()
+                    .is_some_and(|fp| r.source_fingerprint.as_deref() == Some(fp))
+        }) {
+            return Ok(Some((*found).clone()));
+        }
+
+        if let Some(ref target_norm_url) = keys.normalized_source_url {
+            if let Some(found) = active.iter().find(|r| {
+                r.normalized_source_url.is_none()
+                    && r.source_url
+                        .as_deref()
+                        .and_then(normalize_source_url)
+                        .as_deref()
+                        == Some(target_norm_url.as_str())
+            }) {
+                return Ok(Some((*found).clone()));
+            }
+        }
+
+        Ok(None)
     }
 
     async fn server_time(&self) -> Result<DateTime<Utc>, RepoError> {
@@ -626,9 +823,13 @@ impl RecipeRepository for InMemoryRecipeRepository {
             .map(validate_cover_image)
             .transpose()?;
         let mut guard = self.records.write().await;
-        let Some(recipe) = guard.get_mut(&id).filter(|r| r.owner_id == owner_id) else {
+        let Some(current) = guard.get(&id).filter(|r| r.owner_id == owner_id).cloned() else {
             return Ok(None);
         };
+        if status != RecipeStatus::Failed && has_active_dedup_conflict(&guard, &current, Some(id)) {
+            return Err(RepoError::DuplicateRecipe);
+        }
+        let recipe = guard.get_mut(&id).expect("checked above");
 
         recipe.title = extracted.title;
         recipe.summary = extracted.summary;
@@ -673,9 +874,13 @@ impl RecipeRepository for InMemoryRecipeRepository {
         status: RecipeStatus,
     ) -> Result<Option<Recipe>, RepoError> {
         let mut guard = self.records.write().await;
-        let Some(recipe) = guard.get_mut(&id).filter(|r| r.owner_id == owner_id) else {
+        let Some(current) = guard.get(&id).filter(|r| r.owner_id == owner_id).cloned() else {
             return Ok(None);
         };
+        if status != RecipeStatus::Failed && has_active_dedup_conflict(&guard, &current, Some(id)) {
+            return Err(RepoError::DuplicateRecipe);
+        }
+        let recipe = guard.get_mut(&id).expect("checked above");
 
         recipe.status = status;
         recipe.updated_at = next_updated_at(recipe.updated_at);

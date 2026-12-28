@@ -180,21 +180,29 @@ describe('api', () => {
   });
 
   it('sends cover_image in ingestRecipe and explicit null cover_image in updateRecipe', async () => {
-    const mockFetch = vi.fn(async () =>
-      new Response(JSON.stringify({ id: 'r-1', cover_image: null }), {
+    const mockFetch = vi.fn(async (input: string) => {
+      if (input === '/api/recipes/ingest') {
+        return new Response(JSON.stringify({ id: 'r-1', cover_image: null }), {
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ id: 'r-1', cover_image: null }), {
         status: 200,
         headers: { 'content-type': 'application/json' },
-      }),
-    );
+      });
+    });
     vi.stubGlobal('fetch', mockFetch);
 
     const cover = 'data:image/jpeg;base64,AAAA';
-    await ingestRecipe({
+    const ingestResult = await ingestRecipe({
       caption: '特製ハンバーグ',
       image_base64: 'AAAA',
       image_mime_type: 'image/jpeg',
       cover_image: cover,
     });
+    expect(ingestResult.duplicate).toBe(false);
+    expect(ingestResult.recipe.id).toBe('r-1');
     await updateRecipe('r-1', { title: 'ハンバーグ改', cover_image: null });
 
     const calls = mockFetch.mock.calls as unknown as Array<[string, RequestInit]>;
@@ -210,6 +218,59 @@ describe('api', () => {
       title: 'ハンバーグ改',
       cover_image: null,
     });
+  });
+
+  it('detects duplicate ingest responses via X-Recipe-Duplicate header or HTTP 200 status', async () => {
+    const existing = { id: 'r-dup', title: '既存レシピ', status: 'ready' };
+    const mockFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(existing), {
+          status: 200,
+          headers: {
+            'content-type': 'application/json',
+            'x-recipe-duplicate': 'true',
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(existing), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(existing), {
+          status: 200,
+          headers: {
+            'content-type': 'application/json',
+            'x-recipe-duplicate': '   ',
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(existing), {
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+    vi.stubGlobal('fetch', mockFetch);
+
+    const withHeader = await ingestRecipe({ source_url: 'https://www.instagram.com/reel/ABC/' });
+    expect(withHeader).toEqual({ recipe: existing, duplicate: true });
+
+    const status200Fallback = await ingestRecipe({
+      source_url: 'https://www.instagram.com/reel/ABC/',
+    });
+    expect(status200Fallback).toEqual({ recipe: existing, duplicate: true });
+
+    const emptyHeaderFallback = await ingestRecipe({
+      source_url: 'https://www.instagram.com/reel/ABC/',
+    });
+    expect(emptyHeaderFallback).toEqual({ recipe: existing, duplicate: true });
+
+    const created = await ingestRecipe({ source_url: 'https://www.instagram.com/reel/NEW/' });
+    expect(created).toEqual({ recipe: existing, duplicate: false });
   });
 
   it('falls back to in-memory session token when localStorage throws and rejects malformed login payloads', async () => {
