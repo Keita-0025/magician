@@ -12,7 +12,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use url::{Host, Url};
 use uuid::Uuid;
 
@@ -38,7 +38,7 @@ const OG_USER_AGENT: &str = "facebookexternalhit/1.1";
 pub const EMBED_HTML_MAX_BYTES: usize = 2 * 1024 * 1024;
 const EMBED_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const EMBED_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const EMBED_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+pub const EMBED_USER_AGENT: &str = "facebookexternalhit/1.1";
 const MAX_EMBED_VIDEO_URL_RAW_LEN: usize = 8 * 1024;
 #[derive(Debug, Clone, Copy)]
 struct FrameProfile {
@@ -681,11 +681,25 @@ impl Drop for TempMediaFile {
     }
 }
 
-/// Fetches an Instagram post's `og:image` cover photo into memory with SSRF protection.
-/// Implementations are best-effort; pipeline callers must treat `Ok(None)` and errors as non-fatal.
+/// Fetches an Instagram post's cover photo (`EmbeddedMediaImage` poster or `og:image`) into memory
+/// with SSRF protection. Implementations are best-effort; pipeline callers must treat `Ok(None)`
+/// and errors as non-fatal.
 #[async_trait]
 pub trait OgImageFetcher: Send + Sync {
+    fn is_enabled(&self) -> bool {
+        true
+    }
+
     async fn fetch_og_image(&self, source_url: &str) -> Result<Option<TemporaryMedia>, AiError>;
+
+    /// Downloads a pre-extracted, Meta-CDN-validated embed poster image URL without re-fetching
+    /// the Instagram embed HTML.
+    async fn fetch_embed_poster_image(
+        &self,
+        _poster_url: &str,
+    ) -> Result<Option<TemporaryMedia>, AiError> {
+        Ok(None)
+    }
 }
 
 /// No-op `og:image` fetcher used when `AUTO_COVER_THUMBNAIL=false` or in unit tests without network fetches.
@@ -694,14 +708,18 @@ pub struct NoopOgImageFetcher;
 
 #[async_trait]
 impl OgImageFetcher for NoopOgImageFetcher {
+    fn is_enabled(&self) -> bool {
+        false
+    }
+
     async fn fetch_og_image(&self, _source_url: &str) -> Result<Option<TemporaryMedia>, AiError> {
         Ok(None)
     }
 }
 
-/// SSRF-hardened `og:image` fetcher for public Instagram permalinks.
+/// SSRF-hardened cover image fetcher for public Instagram permalinks.
 /// Restricts HTML fetches strictly to Instagram HTTPS permalinks with `facebookexternalhit/1.1`
-/// and downloads the extracted `og:image` URL via DNS-pinned HTTPS fetches.
+/// and downloads extracted poster or `og:image` URLs via DNS-pinned HTTPS fetches.
 #[derive(Debug, Clone)]
 pub struct HttpOgImageFetcher {
     max_html_bytes: usize,
@@ -799,6 +817,50 @@ impl OgImageFetcher for HttpOgImageFetcher {
                 byte_len = img_payload.bytes.len(),
                 content_type = img_payload.content_type.as_deref().unwrap_or(""),
                 "discarding og:image response with unrecognized image magic bytes"
+            );
+            return Ok(None);
+        };
+
+        Ok(Some(TemporaryMedia {
+            bytes: img_payload.bytes,
+            mime_type: mime_type.to_string(),
+        }))
+    }
+
+    async fn fetch_embed_poster_image(
+        &self,
+        poster_url: &str,
+    ) -> Result<Option<TemporaryMedia>, AiError> {
+        let Some(validated_url) = parse_allowed_embed_poster_url(poster_url) else {
+            return Err(AiError::SsrfBlocked(
+                "disallowed Instagram embed poster image URL".to_string(),
+            ));
+        };
+
+        let img_payload = fetch_https_pinned(
+            &validated_url,
+            self.max_image_bytes,
+            self.timeout,
+            OG_CONNECT_TIMEOUT,
+            None,
+            |hop_url| {
+                if is_allowed_embed_poster_url(hop_url.as_str()) {
+                    Ok(())
+                } else {
+                    Err(AiError::SsrfBlocked(format!(
+                        "disallowed Instagram embed poster redirect target: {}",
+                        hop_url.host_str().unwrap_or("<missing>")
+                    )))
+                }
+            },
+        )
+        .await?;
+
+        let Some(mime_type) = detect_image_mime(&img_payload.bytes) else {
+            warn!(
+                byte_len = img_payload.bytes.len(),
+                content_type = img_payload.content_type.as_deref().unwrap_or(""),
+                "discarding embed poster response with unrecognized image magic bytes"
             );
             return Ok(None);
         };
@@ -1101,14 +1163,13 @@ fn find_ascii_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn parse_meta_image_candidate(attrs: &str) -> Option<(MetaImagePriority, &str)> {
+fn for_each_html_attr<'a, F>(attrs: &'a str, mut on_attr: F)
+where
+    F: FnMut(&'a str, &'a str),
+{
     let bytes = attrs.as_bytes();
     let len = bytes.len();
     let mut i = 0;
-
-    let mut property_val: Option<&str> = None;
-    let mut name_val: Option<&str> = None;
-    let mut content_val: Option<&str> = None;
 
     while i < len {
         while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
@@ -1172,6 +1233,16 @@ fn parse_meta_image_candidate(attrs: &str) -> Option<(MetaImagePriority, &str)> 
             ""
         };
 
+        on_attr(attr_name, attr_val);
+    }
+}
+
+fn parse_meta_image_candidate(attrs: &str) -> Option<(MetaImagePriority, &str)> {
+    let mut property_val: Option<&str> = None;
+    let mut name_val: Option<&str> = None;
+    let mut content_val: Option<&str> = None;
+
+    for_each_html_attr(attrs, |attr_name, attr_val| {
         if attr_name.eq_ignore_ascii_case("property") && property_val.is_none() {
             property_val = Some(attr_val);
         } else if attr_name.eq_ignore_ascii_case("name") && name_val.is_none() {
@@ -1179,7 +1250,7 @@ fn parse_meta_image_candidate(attrs: &str) -> Option<(MetaImagePriority, &str)> 
         } else if attr_name.eq_ignore_ascii_case("content") && content_val.is_none() {
             content_val = Some(attr_val);
         }
-    }
+    });
 
     let content = content_val.filter(|c| !c.trim().is_empty())?;
     let key_priority = |key: &str| -> Option<MetaImagePriority> {
@@ -1196,6 +1267,92 @@ fn parse_meta_image_candidate(attrs: &str) -> Option<(MetaImagePriority, &str)> 
         .or_else(|| name_val.and_then(key_priority))?;
 
     Some((priority, content))
+}
+
+fn parse_embed_media_img_src(attrs: &str) -> Option<&str> {
+    let mut has_embed_class = false;
+    let mut src_val: Option<&str> = None;
+
+    for_each_html_attr(attrs, |attr_name, attr_val| {
+        if attr_name.eq_ignore_ascii_case("class") {
+            if attr_val
+                .split_ascii_whitespace()
+                .any(|token| token == "EmbeddedMediaImage")
+            {
+                has_embed_class = true;
+            }
+        } else if attr_name.eq_ignore_ascii_case("src") && src_val.is_none() {
+            src_val = Some(attr_val);
+        }
+    });
+
+    if !has_embed_class {
+        return None;
+    }
+    src_val.filter(|s| !s.trim().is_empty())
+}
+
+fn extract_embed_media_img_url(html: &str) -> Option<String> {
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i < len {
+        let Some(rel_lt) = bytes[i..].iter().position(|&b| b == b'<') else {
+            break;
+        };
+        i += rel_lt;
+
+        if bytes[i..].starts_with(b"<!--") {
+            match find_ascii_subslice(&bytes[i + 4..], b"-->") {
+                Some(rel_end) => {
+                    i = i + 4 + rel_end + 3;
+                    continue;
+                }
+                None => break,
+            }
+        }
+
+        if starts_with_tag_name(&bytes[i..], b"script") {
+            i = skip_raw_text_element(bytes, i + 7, b"script");
+            continue;
+        }
+
+        if starts_with_tag_name(&bytes[i..], b"style") {
+            i = skip_raw_text_element(bytes, i + 6, b"style");
+            continue;
+        }
+
+        if starts_with_tag_name(&bytes[i..], b"img") {
+            let attr_start = i + 4;
+            let Some(tag_end) = find_tag_end(bytes, attr_start) else {
+                break;
+            };
+
+            let attr_str = &html[attr_start..tag_end];
+            if let Some(raw_src) = parse_embed_media_img_src(attr_str) {
+                let decoded = decode_html_entities(raw_src.trim());
+                if let Some(valid_url) = parse_allowed_embed_poster_url(&decoded) {
+                    return Some(valid_url);
+                }
+            }
+
+            i = tag_end + 1;
+            continue;
+        }
+
+        if bytes.get(i + 1).is_some_and(u8::is_ascii_alphabetic) {
+            let Some(tag_end) = find_tag_end(bytes, i + 1) else {
+                break;
+            };
+            i = tag_end + 1;
+            continue;
+        }
+
+        i += 1;
+    }
+
+    None
 }
 
 fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
@@ -1231,8 +1388,16 @@ pub fn encode_safe_image_data_url(bytes: &[u8]) -> Option<String> {
     validate_cover_image(&candidate).ok()
 }
 
-/// Resolves a direct MP4 video URL from a public Instagram embed page with SSRF protection.
-/// Implementations are best-effort; callers must treat `Ok(None)` and errors as non-fatal.
+/// Media URLs extracted from a single Instagram `/embed/captioned/` HTML response.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ResolvedEmbedMedia {
+    pub video_url: Option<String>,
+    pub poster_url: Option<String>,
+}
+
+/// Resolves direct MP4 video and play-button-free poster image URLs from a public Instagram embed
+/// page with SSRF protection. Implementations are best-effort; callers must treat `Ok(None)` /
+/// empty results and errors as non-fatal.
 #[async_trait]
 pub trait EmbedVideoResolver: Send + Sync {
     fn is_enabled(&self) -> bool {
@@ -1240,6 +1405,14 @@ pub trait EmbedVideoResolver: Send + Sync {
     }
 
     async fn resolve_video_url(&self, source_url: &str) -> Result<Option<String>, AiError>;
+
+    /// Resolves both `video_url` and play-button-free `poster_url` from a single embed HTML fetch.
+    async fn resolve_embed_media(&self, source_url: &str) -> Result<ResolvedEmbedMedia, AiError> {
+        Ok(ResolvedEmbedMedia {
+            video_url: self.resolve_video_url(source_url).await?,
+            poster_url: None,
+        })
+    }
 }
 
 /// No-op embed video resolver used in unit tests without network fetches or when disabled.
@@ -1257,9 +1430,10 @@ impl EmbedVideoResolver for NoopEmbedVideoResolver {
     }
 }
 
-/// SSRF-hardened Instagram embed video URL resolver.
+/// SSRF-hardened Instagram embed media resolver.
 /// Fetches `https://www.instagram.com/<kind>/<shortcode>/embed/captioned/` via DNS-pinned HTTPS
-/// with strict host/redirect/size/timeout guards and extracts a validated Meta CDN `video_url`.
+/// with `facebookexternalhit/1.1` and strict host/redirect/size/timeout guards, extracting
+/// validated Meta CDN `video_url` and play-button-free `poster_url` in a single request.
 #[derive(Debug, Clone)]
 pub struct HttpEmbedVideoResolver {
     max_html_bytes: usize,
@@ -1286,9 +1460,17 @@ const LOGIN_REDIRECT_MARKER: &str = "redirected to Instagram login page";
 #[async_trait]
 impl EmbedVideoResolver for HttpEmbedVideoResolver {
     async fn resolve_video_url(&self, source_url: &str) -> Result<Option<String>, AiError> {
+        Ok(self.resolve_embed_media(source_url).await?.video_url)
+    }
+
+    async fn resolve_embed_media(&self, source_url: &str) -> Result<ResolvedEmbedMedia, AiError> {
         let Some(embed_url) = build_instagram_embed_url(source_url) else {
-            return Ok(None);
+            return Ok(ResolvedEmbedMedia::default());
         };
+        let embed_host = Url::parse(&embed_url)
+            .ok()
+            .and_then(|u| u.host_str().map(ToOwned::to_owned))
+            .unwrap_or_default();
 
         let html_payload = match fetch_https_pinned(
             &embed_url,
@@ -1305,6 +1487,12 @@ impl EmbedVideoResolver for HttpEmbedVideoResolver {
                 }
                 let hop_path = hop_url.path().to_ascii_lowercase();
                 if hop_path == "/accounts/login" || hop_path.starts_with("/accounts/login/") {
+                    warn!(
+                        embed_host = %embed_host,
+                        redirect_host = hop_url.host_str().unwrap_or("<missing>"),
+                        redirect_path = %hop_path,
+                        "Instagram embed redirected to login page; aborting fetch early"
+                    );
                     return Err(AiError::MediaFetch(LOGIN_REDIRECT_MARKER.to_string()));
                 }
                 Ok(())
@@ -1314,31 +1502,73 @@ impl EmbedVideoResolver for HttpEmbedVideoResolver {
         {
             Ok(payload) => payload,
             Err(AiError::MediaFetch(msg)) if msg == LOGIN_REDIRECT_MARKER => {
-                debug!("Instagram embed redirected to login page; aborting fetch early");
-                return Ok(None);
+                return Ok(ResolvedEmbedMedia::default());
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                warn!(
+                    embed_host = %embed_host,
+                    error = %err,
+                    "Instagram embed HTML fetch failed"
+                );
+                return Err(err);
+            }
         };
 
+        let final_host = html_payload.final_url.host_str().unwrap_or("<missing>");
         let final_path = html_payload.final_url.path().to_ascii_lowercase();
         if final_path == "/accounts/login" || final_path.starts_with("/accounts/login/") {
-            debug!("Instagram embed redirected to login page; skipping video_url extraction");
-            return Ok(None);
+            warn!(
+                final_host = %final_host,
+                final_path = %final_path,
+                status = html_payload.status,
+                "Instagram embed landed on login page; skipping media extraction"
+            );
+            return Ok(ResolvedEmbedMedia::default());
         }
 
         if let Some(ref ct) = html_payload.content_type {
             let lower_ct = ct.to_ascii_lowercase();
             if lower_ct != "text/html" && lower_ct != "application/xhtml+xml" {
-                debug!(
+                warn!(
+                    final_host = %final_host,
+                    status = html_payload.status,
                     content_type = %ct,
                     "ignoring non-HTML response while fetching Instagram embed page"
                 );
-                return Ok(None);
+                return Ok(ResolvedEmbedMedia::default());
             }
         }
 
         let html = String::from_utf8_lossy(&html_payload.bytes);
-        Ok(extract_embed_video_url(&html))
+        let video_url = extract_embed_video_url(&html);
+        let poster_url = extract_embed_poster_url(&html);
+        let has_video_url = video_url.is_some();
+        let has_poster_url = poster_url.is_some();
+
+        if has_video_url || has_poster_url {
+            info!(
+                final_host = %final_host,
+                status = html_payload.status,
+                html_bytes = html_payload.bytes.len(),
+                has_video_url,
+                has_poster_url,
+                "resolved Instagram embed media metadata"
+            );
+        } else {
+            warn!(
+                final_host = %final_host,
+                status = html_payload.status,
+                html_bytes = html_payload.bytes.len(),
+                has_video_url,
+                has_poster_url,
+                "Instagram embed HTML contained neither video_url nor poster_url"
+            );
+        }
+
+        Ok(ResolvedEmbedMedia {
+            video_url,
+            poster_url,
+        })
     }
 }
 
@@ -1349,6 +1579,20 @@ pub fn is_allowed_embed_video_url(raw_url: &str) -> bool {
 }
 
 pub(crate) fn parse_allowed_embed_video_url(raw_url: &str) -> Option<String> {
+    parse_allowed_meta_cdn_url(raw_url)
+}
+
+/// Validates that an extracted Instagram embed poster URL (`EmbeddedMediaImage` / `display_url`)
+/// is a safe `https://` port-443 URL without credentials hosted on a Meta/Instagram media CDN domain.
+pub fn is_allowed_embed_poster_url(raw_url: &str) -> bool {
+    parse_allowed_embed_poster_url(raw_url).is_some()
+}
+
+pub(crate) fn parse_allowed_embed_poster_url(raw_url: &str) -> Option<String> {
+    parse_allowed_meta_cdn_url(raw_url)
+}
+
+fn parse_allowed_meta_cdn_url(raw_url: &str) -> Option<String> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return None;
@@ -1378,12 +1622,26 @@ pub(crate) fn parse_allowed_embed_video_url(raw_url: &str) -> Option<String> {
 /// Supports both JS-escaped JSON (`\"video_url\":\"...\"`) and standard JSON (`"video_url":"..."`)
 /// in a single UTF-8-safe, linear-time, panic-free scan.
 pub fn extract_embed_video_url(html: &str) -> Option<String> {
+    extract_embed_json_url(html, b"video_url")
+}
+
+/// Extracts and validates a play-button-free poster image URL from Instagram `/embed/captioned/` HTML.
+/// Priority:
+/// 1. `<img ... class="...EmbeddedMediaImage..." ... src="...">` (attribute order independent, HTML entity decoded)
+/// 2. JS-escaped or standard JSON `display_url`
+///
+/// All candidates must pass strict Meta media CDN HTTPS port-443 validation.
+pub fn extract_embed_poster_url(html: &str) -> Option<String> {
+    extract_embed_media_img_url(html).or_else(|| extract_embed_json_url(html, b"display_url"))
+}
+
+fn extract_embed_json_url(html: &str, key: &[u8]) -> Option<String> {
     let bytes = html.as_bytes();
     let mut cursor = 0;
 
-    while let Some(rel) = find_ascii_subslice(&bytes[cursor..], b"video_url") {
+    while let Some(rel) = find_ascii_subslice(&bytes[cursor..], key) {
         let key_pos = cursor + rel;
-        let after_key = key_pos + b"video_url".len();
+        let after_key = key_pos + key.len();
 
         let (raw_candidate, escaped, next_cursor) = if key_pos >= 2
             && &bytes[key_pos - 2..key_pos] == b"\\\""
@@ -1404,7 +1662,7 @@ pub fn extract_embed_video_url(html: &str) -> Option<String> {
 
         if let Some(raw_val) = raw_candidate {
             if let Some(unescaped) = unescape_embed_video_url(raw_val, escaped) {
-                if let Some(valid_url) = parse_allowed_embed_video_url(&unescaped) {
+                if let Some(valid_url) = parse_allowed_meta_cdn_url(&unescaped) {
                     return Some(valid_url);
                 }
             }

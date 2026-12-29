@@ -5,7 +5,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use thiserror::Error;
 use tokio::sync::{Notify, Semaphore};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, info_span, warn, Instrument};
 use uuid::Uuid;
 
 use crate::domain::{validate_cover_image, ExtractedRecipe, RecipeStatus};
@@ -18,8 +18,9 @@ use crate::instagram::{
 };
 use crate::repository::RecipeRepository;
 use crate::thumbnail::{
-    encode_safe_image_data_url, parse_allowed_embed_video_url, EmbedVideoResolver,
-    NoopEmbedVideoResolver, NoopOgImageFetcher, OgImageFetcher, ThumbnailExtractor,
+    encode_safe_image_data_url, parse_allowed_embed_poster_url, parse_allowed_embed_video_url,
+    EmbedVideoResolver, NoopEmbedVideoResolver, NoopOgImageFetcher, OgImageFetcher,
+    ResolvedEmbedMedia, ThumbnailExtractor,
 };
 
 #[derive(Debug, Error)]
@@ -54,11 +55,13 @@ struct Stage2Output {
 /// Two-stage Gemini extraction pipeline:
 /// Stage 1 extracts a fast draft from text/caption (`processing` -> `enriching` or `ready`).
 /// When no direct media is attached and `source_url` is an Instagram permalink, resolves the
-/// public embed page's MP4 `video_url` best-effort before running Stage 2.
+/// public embed page's MP4 `video_url` and play-button-free `poster_url` best-effort in a single
+/// fetch before running Stage 2.
 /// Stage 2 fetches temporary media in memory only, enriches via multimodal Gemini, extracts a
 /// best-effort single-frame JPEG cover thumbnail, and drops raw media bytes immediately.
-/// Whenever embed resolution or Stage 2 thumbnail extraction cannot yield a cover photo, falls
-/// back best-effort to fetching the post's `og:image` cover photo while preserving Stage 1 drafts.
+/// Whenever embed resolution or Stage 2 thumbnail extraction cannot yield a cover photo, prefers
+/// the play-button-free embed poster (`EmbeddedMediaImage` / `display_url`) before falling back
+/// best-effort to the post's `og:image` while preserving Stage 1 drafts.
 pub struct RecipePipeline {
     repo: Arc<dyn RecipeRepository>,
     ai: Arc<dyn RecipeAiClient>,
@@ -152,8 +155,13 @@ impl RecipePipeline {
                     let stage1_cover = if may_run_stage2 {
                         None
                     } else {
-                        self.resolve_og_cover_image(job.recipe_id, source_url.as_deref())
-                            .await
+                        self.resolve_fallback_cover_image(
+                            job.recipe_id,
+                            source_url.as_deref(),
+                            None,
+                            false,
+                        )
+                        .await
                     };
                     match self
                         .repo
@@ -213,17 +221,22 @@ impl RecipePipeline {
 
         let mut final_title = stage1_draft.as_ref().map(|d| d.title.clone());
 
-        // Best-effort Instagram embed video resolution when only a permalink was supplied.
+        // Best-effort Instagram embed resolution (video_url + play-button-free poster_url)
+        // in a single HTML fetch when only a permalink was supplied.
         let mut effective_media_url = media_url;
         let mut resolved_from_embed = false;
+        let mut embed_poster_url: Option<String> = None;
+        let mut embed_already_resolved = false;
         if inline_media.is_none() && effective_media_url.is_none() && can_resolve_embed_video {
-            if let Some(video_url) = self
-                .resolve_embed_video_url(job.recipe_id, source_url.as_deref())
-                .await
-            {
+            let resolved = self
+                .resolve_embed_media(job.recipe_id, source_url.as_deref())
+                .await;
+            embed_already_resolved = true;
+            if let Some(video_url) = resolved.video_url {
                 effective_media_url = Some(video_url);
                 resolved_from_embed = true;
             }
+            embed_poster_url = resolved.poster_url;
         }
 
         let has_stage2_media = inline_media.is_some() || effective_media_url.is_some();
@@ -286,7 +299,12 @@ impl RecipePipeline {
                             });
                     if safe_cover.is_none() {
                         safe_cover = self
-                            .resolve_og_cover_image(job.recipe_id, source_url.as_deref())
+                            .resolve_fallback_cover_image(
+                                job.recipe_id,
+                                source_url.as_deref(),
+                                embed_poster_url.as_deref(),
+                                embed_already_resolved,
+                            )
                             .await;
                     }
                     match self
@@ -338,6 +356,8 @@ impl RecipePipeline {
                                 job.recipe_id,
                                 &draft,
                                 source_url.as_deref(),
+                                embed_poster_url.as_deref(),
+                                embed_already_resolved,
                             )
                             .await
                         {
@@ -369,6 +389,8 @@ impl RecipePipeline {
                         job.recipe_id,
                         &draft,
                         source_url.as_deref(),
+                        embed_poster_url.as_deref(),
+                        embed_already_resolved,
                     )
                     .await
                 {
@@ -419,15 +441,24 @@ impl RecipePipeline {
         recipe_id: Uuid,
         draft: &ExtractedRecipe,
         source_url: Option<&str>,
+        embed_poster_url: Option<&str>,
+        embed_already_resolved: bool,
     ) -> bool {
-        let og_cover = self.resolve_og_cover_image(recipe_id, source_url).await;
-        let persist_result = if og_cover.is_some() {
+        let fallback_cover = self
+            .resolve_fallback_cover_image(
+                recipe_id,
+                source_url,
+                embed_poster_url,
+                embed_already_resolved,
+            )
+            .await;
+        let persist_result = if fallback_cover.is_some() {
             self.repo
                 .update_extraction(
                     owner_id,
                     recipe_id,
                     draft.clone(),
-                    og_cover,
+                    fallback_cover,
                     RecipeStatus::Ready,
                 )
                 .await
@@ -456,33 +487,63 @@ impl RecipePipeline {
         }
     }
 
-    async fn resolve_embed_video_url(
+    async fn resolve_embed_media(
         &self,
         recipe_id: Uuid,
         source_url: Option<&str>,
-    ) -> Option<String> {
-        let url = source_url?;
-        build_instagram_embed_url(url)?;
+    ) -> ResolvedEmbedMedia {
+        let Some(url) = source_url else {
+            return ResolvedEmbedMedia::default();
+        };
+        if build_instagram_embed_url(url).is_none() {
+            return ResolvedEmbedMedia::default();
+        }
 
-        match self.embed_video_resolver.resolve_video_url(url).await {
-            Ok(Some(raw_video_url)) => match parse_allowed_embed_video_url(&raw_video_url) {
-                Some(valid) => Some(valid),
-                None => {
-                    warn!(
-                        recipe_id = %recipe_id,
-                        "discarding disallowed Instagram embed video_url from resolver"
+        let span = info_span!("embed_resolve", recipe_id = %recipe_id);
+        match self
+            .embed_video_resolver
+            .resolve_embed_media(url)
+            .instrument(span)
+            .await
+        {
+            Ok(resolved) => {
+                let video_url =
+                    resolved.video_url.and_then(
+                        |raw_video_url| match parse_allowed_embed_video_url(&raw_video_url) {
+                            Some(valid) => Some(valid),
+                            None => {
+                                warn!(
+                                    recipe_id = %recipe_id,
+                                    "discarding disallowed Instagram embed video_url from resolver"
+                                );
+                                None
+                            }
+                        },
                     );
-                    None
+                let poster_url = resolved.poster_url.and_then(|raw_poster_url| {
+                    match parse_allowed_embed_poster_url(&raw_poster_url) {
+                        Some(valid) => Some(valid),
+                        None => {
+                            warn!(
+                                recipe_id = %recipe_id,
+                                "discarding disallowed Instagram embed poster_url from resolver"
+                            );
+                            None
+                        }
+                    }
+                });
+                ResolvedEmbedMedia {
+                    video_url,
+                    poster_url,
                 }
-            },
-            Ok(None) => None,
+            }
             Err(err) => {
-                warn!(
+                debug!(
                     recipe_id = %recipe_id,
                     error = %err,
-                    "best-effort Instagram embed video resolution failed"
+                    "best-effort Instagram embed media resolution failed"
                 );
-                None
+                ResolvedEmbedMedia::default()
             }
         }
     }
@@ -541,16 +602,66 @@ impl RecipePipeline {
         result
     }
 
-    async fn resolve_og_cover_image(
+    async fn resolve_fallback_cover_image(
         &self,
         recipe_id: Uuid,
         source_url: Option<&str>,
+        pre_resolved_poster_url: Option<&str>,
+        embed_already_resolved: bool,
     ) -> Option<String> {
+        if !self.og_image_fetcher.is_enabled() {
+            return None;
+        }
         let url = source_url?;
         if !is_instagram_https_permalink(url) {
             return None;
         }
 
+        // 1. Prefer play-button-free poster image from `/embed/captioned/` (`EmbeddedMediaImage` / `display_url`).
+        //    All poster URLs reaching this point have already been validated via `resolve_embed_media`,
+        //    and `HttpOgImageFetcher::fetch_embed_poster_image` also re-validates every hop.
+        let mut poster_url = pre_resolved_poster_url.map(ToOwned::to_owned);
+        if poster_url.is_none()
+            && !embed_already_resolved
+            && self.embed_video_resolver.is_enabled()
+            && build_instagram_embed_url(url).is_some()
+        {
+            poster_url = self
+                .resolve_embed_media(recipe_id, Some(url))
+                .await
+                .poster_url;
+        }
+
+        if let Some(ref valid_poster_url) = poster_url {
+            match self
+                .og_image_fetcher
+                .fetch_embed_poster_image(valid_poster_url)
+                .await
+            {
+                Ok(Some(media)) => {
+                    if let Some(cover) = self
+                        .encode_cover_image_media(recipe_id, &media, "embed poster")
+                        .await
+                    {
+                        info!(
+                            recipe_id = %recipe_id,
+                            "populated cover image from Instagram embed poster"
+                        );
+                        return Some(cover);
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    warn!(
+                        recipe_id = %recipe_id,
+                        error = %err,
+                        "best-effort Instagram embed poster fetch failed; falling back to og:image"
+                    );
+                }
+            }
+        }
+
+        // 2. Final fallback: conventional `og:image` from the permalink HTML.
         let media = match self.og_image_fetcher.fetch_og_image(url).await {
             Ok(Some(media)) => media,
             Ok(None) => return None,
@@ -564,9 +675,27 @@ impl RecipePipeline {
             }
         };
 
+        let cover = self
+            .encode_cover_image_media(recipe_id, &media, "og:image")
+            .await;
+        if cover.is_some() {
+            info!(
+                recipe_id = %recipe_id,
+                "populated cover image from Instagram og:image fallback"
+            );
+        }
+        cover
+    }
+
+    async fn encode_cover_image_media(
+        &self,
+        recipe_id: Uuid,
+        media: &TemporaryMedia,
+        source_label: &'static str,
+    ) -> Option<String> {
         if let Some(raw_cover) = self
             .thumbnail_extractor
-            .extract_cover_image(&media, None)
+            .extract_cover_image(media, None)
             .await
         {
             match validate_cover_image(&raw_cover) {
@@ -574,8 +703,9 @@ impl RecipePipeline {
                 Err(err) => {
                     warn!(
                         recipe_id = %recipe_id,
+                        source = source_label,
                         error = %err,
-                        "discarding invalid og:image thumbnail from extractor"
+                        "discarding invalid fallback thumbnail from extractor"
                     );
                 }
             }
@@ -586,9 +716,10 @@ impl RecipePipeline {
             None => {
                 warn!(
                     recipe_id = %recipe_id,
+                    source = source_label,
                     byte_len = media.bytes.len(),
                     mime_type = %media.mime_type,
-                    "og:image fallback encoding failed validation or exceeded size limit"
+                    "fallback cover image encoding failed validation or exceeded size limit"
                 );
                 None
             }

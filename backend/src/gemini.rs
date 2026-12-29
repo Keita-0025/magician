@@ -292,6 +292,7 @@ pub(crate) struct FetchedPayload {
     pub bytes: Vec<u8>,
     pub content_type: Option<String>,
     pub final_url: Url,
+    pub status: u16,
 }
 
 /// Fetches an HTTPS resource in memory with per-hop DNS pinning, private-IP blocking,
@@ -345,10 +346,10 @@ where
             req = req.header(reqwest::header::USER_AGENT, ua);
         }
 
-        let mut response = req
-            .send()
-            .await
-            .map_err(|e| AiError::MediaFetch(format!("request failed: {e}")))?;
+        let mut response = req.send().await.map_err(|e| {
+            let host = current_url.host_str().unwrap_or("<missing>");
+            AiError::MediaFetch(format!("request failed for {host}: {}", e.without_url()))
+        })?;
 
         if response.status().is_redirection() {
             if hop == MAX_REDIRECT_HOPS {
@@ -374,10 +375,11 @@ where
             continue;
         }
 
-        if !response.status().is_success() {
+        let status = response.status();
+        if !status.is_success() {
             return Err(AiError::MediaFetch(format!(
                 "media server returned HTTP {}",
-                response.status()
+                status
             )));
         }
 
@@ -397,11 +399,13 @@ where
             .map(ToOwned::to_owned);
 
         let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| AiError::MediaFetch(format!("failed reading media stream: {e}")))?
-        {
+        while let Some(chunk) = response.chunk().await.map_err(|e| {
+            let host = current_url.host_str().unwrap_or("<missing>");
+            AiError::MediaFetch(format!(
+                "failed reading media stream from {host}: {}",
+                e.without_url()
+            ))
+        })? {
             if bytes.len().saturating_add(chunk.len()) > max_bytes {
                 return Err(AiError::PayloadTooLarge(max_bytes));
             }
@@ -416,6 +420,7 @@ where
             bytes,
             content_type,
             final_url: current_url,
+            status: status.as_u16(),
         });
     }
 

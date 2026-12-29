@@ -43,10 +43,11 @@ use magician_backend::rate_limit::{extract_client_ip, SlidingWindowLimiter};
 use magician_backend::repository::{InMemoryRecipeRepository, RecipeRepository, RepoError};
 use magician_backend::thumbnail::{
     build_seek_candidates, decode_html_entities, encode_safe_image_data_url,
-    extract_embed_video_url, extract_og_image_url, is_allowed_embed_video_url,
-    is_allowed_og_image_url, EmbedVideoResolver, FfmpegThumbnailExtractor, HttpEmbedVideoResolver,
-    HttpOgImageFetcher, NoopEmbedVideoResolver, NoopOgImageFetcher, NoopThumbnailExtractor,
-    OgImageFetcher, ThumbnailExtractor,
+    extract_embed_poster_url, extract_embed_video_url, extract_og_image_url,
+    is_allowed_embed_poster_url, is_allowed_embed_video_url, is_allowed_og_image_url,
+    EmbedVideoResolver, FfmpegThumbnailExtractor, HttpEmbedVideoResolver, HttpOgImageFetcher,
+    NoopEmbedVideoResolver, NoopOgImageFetcher, NoopThumbnailExtractor, OgImageFetcher,
+    ResolvedEmbedMedia, ThumbnailExtractor, EMBED_USER_AGENT,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -7391,4 +7392,905 @@ async fn embed_video_review_regressions_ssrf_mime_parser_and_pipeline_edges() {
     let saved_recover = repo.get("default", rec_recover.id).await.unwrap().unwrap();
     assert_eq!(saved_recover.status, RecipeStatus::Ready);
     assert_eq!(saved_recover.title, "動画から救済成功");
+}
+
+// ---------------------------------------------------------------------------
+// 10. Instagram embed UA & play-button-free EmbeddedMediaImage poster fallback
+// ---------------------------------------------------------------------------
+
+struct MockEmbedMediaResolver {
+    result: Mutex<Result<ResolvedEmbedMedia, String>>,
+    seen_urls: Mutex<Vec<String>>,
+}
+
+impl MockEmbedMediaResolver {
+    fn resolved(video_url: Option<&str>, poster_url: Option<&str>) -> Self {
+        Self {
+            result: Mutex::new(Ok(ResolvedEmbedMedia {
+                video_url: video_url.map(ToOwned::to_owned),
+                poster_url: poster_url.map(ToOwned::to_owned),
+            })),
+            seen_urls: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl EmbedVideoResolver for MockEmbedMediaResolver {
+    async fn resolve_video_url(&self, source_url: &str) -> Result<Option<String>, AiError> {
+        Ok(self.resolve_embed_media(source_url).await?.video_url)
+    }
+
+    async fn resolve_embed_media(&self, source_url: &str) -> Result<ResolvedEmbedMedia, AiError> {
+        self.seen_urls.lock().unwrap().push(source_url.to_string());
+        match self.result.lock().unwrap().clone() {
+            Ok(media) => Ok(media),
+            Err(msg) => Err(AiError::MediaFetch(msg)),
+        }
+    }
+}
+
+struct MockPosterAndOgFetcher {
+    poster_response: Mutex<MockOgResult>,
+    og_response: Mutex<MockOgResult>,
+    seen_poster_urls: Mutex<Vec<String>>,
+    seen_og_urls: Mutex<Vec<String>>,
+}
+
+impl MockPosterAndOgFetcher {
+    fn new(poster_response: MockOgResult, og_response: MockOgResult) -> Self {
+        Self {
+            poster_response: Mutex::new(poster_response),
+            og_response: Mutex::new(og_response),
+            seen_poster_urls: Mutex::new(Vec::new()),
+            seen_og_urls: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl OgImageFetcher for MockPosterAndOgFetcher {
+    async fn fetch_og_image(&self, source_url: &str) -> Result<Option<TemporaryMedia>, AiError> {
+        self.seen_og_urls
+            .lock()
+            .unwrap()
+            .push(source_url.to_string());
+        match &*self.og_response.lock().unwrap() {
+            MockOgResult::Media(media) => Ok(Some(media.clone())),
+            MockOgResult::Empty => Ok(None),
+            MockOgResult::Error(msg) => Err(AiError::MediaFetch(msg.clone())),
+        }
+    }
+
+    async fn fetch_embed_poster_image(
+        &self,
+        poster_url: &str,
+    ) -> Result<Option<TemporaryMedia>, AiError> {
+        self.seen_poster_urls
+            .lock()
+            .unwrap()
+            .push(poster_url.to_string());
+        match &*self.poster_response.lock().unwrap() {
+            MockOgResult::Media(media) => Ok(Some(media.clone())),
+            MockOgResult::Empty => Ok(None),
+            MockOgResult::Error(msg) => Err(AiError::MediaFetch(msg.clone())),
+        }
+    }
+}
+
+#[test]
+fn embed_user_agent_and_extract_embed_poster_url_cases() {
+    // 0. Embed resolver must use facebookexternalhit/1.1 so Instagram returns SSR embed HTML.
+    assert_eq!(EMBED_USER_AGENT, "facebookexternalhit/1.1");
+
+    // 1. Primary: <img class="EmbeddedMediaImage" src="..."> with &amp; HTML entity decoding.
+    let img_class_first = r#"<html><body>
+        <img class="EmbeddedMediaImage" src="https://scontent-nrt1-1.cdninstagram.com/v/t51.2885-15/clean_dish.jpg?stp=dst-jpg_e35&amp;_nc_ht=scontent-nrt1-1.cdninstagram.com&amp;oh=abc123" alt="cover">
+    </body></html>"#;
+    assert_eq!(
+        extract_embed_poster_url(img_class_first).as_deref(),
+        Some("https://scontent-nrt1-1.cdninstagram.com/v/t51.2885-15/clean_dish.jpg?stp=dst-jpg_e35&_nc_ht=scontent-nrt1-1.cdninstagram.com&oh=abc123")
+    );
+
+    // 2. Primary with reversed attribute order (src before class), extra classes, single quotes, numeric entities.
+    let img_src_first = r#"<html><body>
+        <IMG src='https://instagram.fnrt1-1.fna.fbcdn.net/v/t51.2885-15/dish_rev.jpg?a=1&#x26;b=2&#38;c=3' loading="lazy" class="EmbedFrame EmbeddedMediaImage MediaCover" />
+    </body></html>"#;
+    assert_eq!(
+        extract_embed_poster_url(img_src_first).as_deref(),
+        Some("https://instagram.fnrt1-1.fna.fbcdn.net/v/t51.2885-15/dish_rev.jpg?a=1&b=2&c=3")
+    );
+
+    // 3. EmbeddedMediaImage takes priority over earlier display_url in <script>.
+    let both_present = r#"<html><head><script>
+        window.__data = "{\"display_url\":\"https:\\/\\/scontent.cdninstagram.com\\/v\\/from_json.jpg\"}";
+    </script></head><body>
+        <img class="EmbeddedMediaImage" src="https://scontent.cdninstagram.com/v/from_img_tag.jpg?k=1&amp;v=2">
+    </body></html>"#;
+    assert_eq!(
+        extract_embed_poster_url(both_present).as_deref(),
+        Some("https://scontent.cdninstagram.com/v/from_img_tag.jpg?k=1&v=2")
+    );
+
+    // 4. Skips commented / script / style / other-tag-attr / partial-class-match / non-Meta-CDN <img> and picks valid one.
+    let tricky_imgs = r#"<html><body>
+        <!-- <img class="EmbeddedMediaImage" src="https://scontent.cdninstagram.com/v/commented.jpg"> -->
+        <script>const x = '<img class="EmbeddedMediaImage" src="https://scontent.cdninstagram.com/v/in_script.jpg">';</script>
+        <style>.a { content: '<img class="EmbeddedMediaImage" src="https://scontent.cdninstagram.com/v/in_style.jpg">'; }</style>
+        <meta name="description" content='<img class="EmbeddedMediaImage" src="https://scontent.cdninstagram.com/v/in_meta_attr.jpg">'>
+        <img class="FakeEmbeddedMediaImage" src="https://scontent.cdninstagram.com/v/partial.jpg">
+        <img class="EmbeddedMediaImage" src="https://evil.example.com/blocked.jpg">
+        <img class="EmbeddedMediaImage" src="">
+        <img class="EmbeddedMediaImage" src="https://lookaside.fbsbx.com/ig_messaging_cdn/real_poster.jpg?ok=1">
+    </body></html>"#;
+    assert_eq!(
+        extract_embed_poster_url(tricky_imgs).as_deref(),
+        Some("https://lookaside.fbsbx.com/ig_messaging_cdn/real_poster.jpg?ok=1")
+    );
+
+    // 5. Fallback to JS-escaped and standard JSON display_url when no EmbeddedMediaImage <img> exists.
+    let escaped_display_url = r#"<script>window.__additionalDataLoaded('extra', "{\"shortcode_media\":{\"display_url\":\"https:\\/\\/scontent-nrt1-1.cdninstagram.com\\/v\\/t51.2885-15\\/escaped.jpg?a=1\\u0026b=2\"}}");</script>"#;
+    assert_eq!(
+        extract_embed_poster_url(escaped_display_url).as_deref(),
+        Some("https://scontent-nrt1-1.cdninstagram.com/v/t51.2885-15/escaped.jpg?a=1&b=2")
+    );
+
+    let plain_display_url = r#"{"items":[{"display_url":null},{"display_url":""},{"display_url":"https://evil.example.com/fake.jpg"},{"display_url":"https:\/\/scontent.cdninstagram.com\/v\/plain.jpg?x=1\u0026y=2"}]}"#;
+    assert_eq!(
+        extract_embed_poster_url(plain_display_url).as_deref(),
+        Some("https://scontent.cdninstagram.com/v/plain.jpg?x=1&y=2")
+    );
+
+    // 6. Rejects non-Meta CDN hosts, HTTP, non-443 ports, credentials, and IP literals in both <img> and display_url.
+    for disallowed in [
+        "https://evil.example.com/poster.jpg",
+        "https://cdninstagram.com.evil.com/poster.jpg",
+        "https://notfbcdn.net/poster.jpg",
+        "http://scontent.cdninstagram.com/v/insecure.jpg",
+        "https://scontent.cdninstagram.com:8443/v/port.jpg",
+        "https://user:pass@scontent.cdninstagram.com/v/cred.jpg",
+        "https://127.0.0.1/v/local.jpg",
+        "https://93.184.216.34/v/ip.jpg",
+        "https://[::1]/v/ipv6.jpg",
+        "https://localhost/v/local.jpg",
+    ] {
+        assert!(
+            !is_allowed_embed_poster_url(disallowed),
+            "expected disallowed poster URL: {disallowed}"
+        );
+        let img_html = format!(r#"<img class="EmbeddedMediaImage" src="{disallowed}">"#);
+        assert_eq!(
+            extract_embed_poster_url(&img_html),
+            None,
+            "expected None for <img> with {disallowed}"
+        );
+        let json_html = format!(r#"{{"display_url":"{disallowed}"}}"#);
+        assert_eq!(
+            extract_embed_poster_url(&json_html),
+            None,
+            "expected None for display_url with {disallowed}"
+        );
+    }
+
+    // 7. Empty, truncated, malformed HTML, and tricky UTF-8 boundaries never panic.
+    for broken in [
+        "",
+        "   ",
+        "<html><body>no image</body></html>",
+        "<img class=\"EmbeddedMediaImage\" src=\"https://scontent.cdninstagram.com/unterminated",
+        "<!-- unterminated comment <img class=\"EmbeddedMediaImage\" src=\"https://scontent.cdninstagram.com/a.jpg\">",
+        "<script>unterminated <img class=\"EmbeddedMediaImage\" src=\"https://scontent.cdninstagram.com/a.jpg\">",
+        "日本語{\"display_url\":\"日本語\\あ",
+        r#"{"display_url":"https://scontent.cdninstagram.com/a.jpg?x=\u0000"}"#,
+        r#"{"display_url":"https://scontent.cdninstagram.com/a.jpg?x=\uD83C"}"#,
+    ] {
+        assert_eq!(
+            extract_embed_poster_url(broken),
+            None,
+            "expected None for malformed input: {broken:?}"
+        );
+    }
+
+    // 8. Oversized (>8KiB) display_url is safely skipped and subsequent valid display_url is extracted.
+    let huge = "a".repeat(9000);
+    let oversized_then_valid = format!(
+        r#"{{"first":{{"display_url":"https://scontent.cdninstagram.com/{huge}.jpg"}},"second":{{"display_url":"https://scontent.cdninstagram.com/v/after_huge.jpg"}}}}"#
+    );
+    assert_eq!(
+        extract_embed_poster_url(&oversized_then_valid).as_deref(),
+        Some("https://scontent.cdninstagram.com/v/after_huge.jpg")
+    );
+}
+
+#[tokio::test]
+async fn http_og_image_fetcher_embed_poster_ssrf_guards() {
+    let fetcher = HttpOgImageFetcher::new(5 * 1024 * 1024);
+    assert!(fetcher.is_enabled());
+    for disallowed in [
+        "https://evil.example.com/poster.jpg",
+        "http://scontent.cdninstagram.com/v/insecure.jpg",
+        "https://scontent.cdninstagram.com:8443/v/port.jpg",
+        "https://user:pass@scontent.cdninstagram.com/v/cred.jpg",
+        "https://93.184.216.34/poster.jpg",
+        "https://127.0.0.1/poster.jpg",
+        "https://localhost/poster.jpg",
+    ] {
+        let err = fetcher
+            .fetch_embed_poster_image(disallowed)
+            .await
+            .expect_err("disallowed embed poster URL must fail with SsrfBlocked");
+        assert!(
+            matches!(err, AiError::SsrfBlocked(_)),
+            "expected SsrfBlocked for {disallowed}, got {err:?}"
+        );
+    }
+
+    assert!(!NoopOgImageFetcher.is_enabled());
+    assert!(NoopOgImageFetcher
+        .fetch_embed_poster_image("https://scontent.cdninstagram.com/v/ok.jpg")
+        .await
+        .unwrap()
+        .is_none());
+
+    let resolver = HttpEmbedVideoResolver::new();
+    let disallowed_resolved = resolver
+        .resolve_embed_media("https://example.com/reel/EXTERNAL/")
+        .await
+        .unwrap();
+    assert_eq!(disallowed_resolved, ResolvedEmbedMedia::default());
+}
+
+#[tokio::test]
+async fn pipeline_embed_poster_fallback_priority_and_real_ffmpeg() {
+    let raw_poster_jpeg = b"\xff\xd8\xff\xe0clean-embed-poster-no-play-button".to_vec();
+    let expected_poster_cover = encode_safe_image_data_url(&raw_poster_jpeg).unwrap();
+    let raw_og_jpeg = b"\xff\xd8\xff\xe0legacy-og-image-with-play-button".to_vec();
+    let expected_og_cover = encode_safe_image_data_url(&raw_og_jpeg).unwrap();
+    let valid_poster_url =
+        "https://scontent-nrt1-1.cdninstagram.com/v/t51.2885-15/clean_poster.jpg?oh=1&oe=2";
+    let valid_mp4_url =
+        "https://instagram.fnrt1-1.fna.fbcdn.net/v/t50.2886-16/reel_demo.mp4?oh=abc&oe=123";
+
+    let repo = Arc::new(InMemoryRecipeRepository::new());
+
+    // 1. video_url=None + EmbeddedMediaImage poster_url present ->
+    //    clean poster image is adopted BEFORE og:image, fetch_og_image is NOT called,
+    //    and resolve_embed_media is called only ONCE (no duplicate embed HTML fetch).
+    let resolver1 = Arc::new(MockEmbedMediaResolver::resolved(
+        None,
+        Some(valid_poster_url),
+    ));
+    let cover_fetcher1 = Arc::new(MockPosterAndOgFetcher::new(
+        MockOgResult::Media(TemporaryMedia {
+            bytes: raw_poster_jpeg.clone(),
+            mime_type: "image/jpeg".to_string(),
+        }),
+        MockOgResult::Media(TemporaryMedia {
+            bytes: raw_og_jpeg.clone(),
+            mime_type: "image/jpeg".to_string(),
+        }),
+    ));
+    let pipeline1 = RecipePipeline::new(
+        repo.clone(),
+        Arc::new(MockAiClient::new(
+            Some(Ok(sample_extracted("埋め込み制限リールレシピ", false))),
+            None,
+        )),
+        Arc::new(MockMediaFetcher::err(
+            "must not be called without video_url",
+        )),
+        Arc::new(MockThumbnailExtractor::returning(None)),
+        Arc::new(RecordingMessenger::default()),
+        "https://magician.example.com".to_string(),
+    )
+    .with_embed_video_resolver(resolver1.clone())
+    .with_og_image_fetcher(cover_fetcher1.clone());
+
+    let rec1 = repo
+        .create(Recipe::new_processing("default", "解析中", None, None))
+        .await
+        .unwrap();
+    pipeline1
+        .execute(PipelineJob {
+            recipe_id: rec1.id,
+            owner_id: "default".to_string(),
+            caption: Some("再生マーク無しポスター検証".to_string()),
+            source_url: Some("https://www.instagram.com/reel/POSTER_ONLY_1/".to_string()),
+            source_author: None,
+            media_url: None,
+            inline_media: None,
+            reply_to_instagram_sender: None,
+        })
+        .await;
+
+    let saved1 = repo.get("default", rec1.id).await.unwrap().unwrap();
+    assert_eq!(saved1.status, RecipeStatus::Ready);
+    assert_eq!(
+        saved1.cover_image.as_deref(),
+        Some(expected_poster_cover.as_str())
+    );
+    assert_eq!(resolver1.seen_urls.lock().unwrap().len(), 1);
+    assert_eq!(
+        *cover_fetcher1.seen_poster_urls.lock().unwrap(),
+        vec![valid_poster_url.to_string()]
+    );
+    assert!(
+        cover_fetcher1.seen_og_urls.lock().unwrap().is_empty(),
+        "fetch_og_image must NOT be called when embed poster succeeded"
+    );
+
+    // 2. video_url present + Stage 2 fails (or thumbnail extraction returns None) + poster_url present ->
+    //    falls back to clean embed poster without re-fetching embed HTML and without calling og:image.
+    for (label, media_fetcher, stage2_ai) in [
+        (
+            "mp4_fetch_error",
+            Arc::new(MockMediaFetcher::err("403 expired")) as Arc<dyn MediaFetcher>,
+            Some(Ok(sample_extracted("unused", false))),
+        ),
+        (
+            "stage2_thumb_none",
+            Arc::new(MockMediaFetcher::ok(vec![0, 0, 0, 24], "video/mp4")) as Arc<dyn MediaFetcher>,
+            Some(Ok(sample_extracted("動画解析成功・サムネ失敗", false))),
+        ),
+    ] {
+        let resolver = Arc::new(MockEmbedMediaResolver::resolved(
+            Some(valid_mp4_url),
+            Some(valid_poster_url),
+        ));
+        let cover_fetcher = Arc::new(MockPosterAndOgFetcher::new(
+            MockOgResult::Media(TemporaryMedia {
+                bytes: raw_poster_jpeg.clone(),
+                mime_type: "image/jpeg".to_string(),
+            }),
+            MockOgResult::Media(TemporaryMedia {
+                bytes: raw_og_jpeg.clone(),
+                mime_type: "image/jpeg".to_string(),
+            }),
+        ));
+        let p = RecipePipeline::new(
+            repo.clone(),
+            Arc::new(MockAiClient::new(
+                Some(Ok(sample_extracted(&format!("Stage1:{label}"), false))),
+                stage2_ai,
+            )),
+            media_fetcher,
+            Arc::new(MockThumbnailExtractor::returning(None)),
+            Arc::new(RecordingMessenger::default()),
+            "https://magician.example.com".to_string(),
+        )
+        .with_embed_video_resolver(resolver.clone())
+        .with_og_image_fetcher(cover_fetcher.clone());
+
+        let rec = repo
+            .create(Recipe::new_processing("default", "解析中", None, None))
+            .await
+            .unwrap();
+        p.execute(PipelineJob {
+            recipe_id: rec.id,
+            owner_id: "default".to_string(),
+            caption: Some("動画失敗時ポスター優先".to_string()),
+            source_url: Some(format!("https://www.instagram.com/reel/S2_POSTER_{label}/")),
+            source_author: None,
+            media_url: None,
+            inline_media: None,
+            reply_to_instagram_sender: None,
+        })
+        .await;
+
+        let saved = repo.get("default", rec.id).await.unwrap().unwrap();
+        assert_eq!(saved.status, RecipeStatus::Ready, "case {label}");
+        assert_eq!(
+            saved.cover_image.as_deref(),
+            Some(expected_poster_cover.as_str()),
+            "expected clean embed poster for {label}"
+        );
+        assert_eq!(resolver.seen_urls.lock().unwrap().len(), 1);
+        assert_eq!(cover_fetcher.seen_poster_urls.lock().unwrap().len(), 1);
+        assert!(cover_fetcher.seen_og_urls.lock().unwrap().is_empty());
+    }
+
+    // 3. video_url=None + poster_url=None -> falls back to og:image.
+    let cover_fetcher_og = Arc::new(MockPosterAndOgFetcher::new(
+        MockOgResult::Empty,
+        MockOgResult::Media(TemporaryMedia {
+            bytes: raw_og_jpeg.clone(),
+            mime_type: "image/jpeg".to_string(),
+        }),
+    ));
+    let p_og = RecipePipeline::new(
+        repo.clone(),
+        Arc::new(MockAiClient::new(
+            Some(Ok(sample_extracted("ポスター無しOGフォールバック", false))),
+            None,
+        )),
+        Arc::new(MockMediaFetcher::err("unused")),
+        Arc::new(MockThumbnailExtractor::returning(None)),
+        Arc::new(RecordingMessenger::default()),
+        "https://magician.example.com".to_string(),
+    )
+    .with_embed_video_resolver(Arc::new(MockEmbedMediaResolver::resolved(None, None)))
+    .with_og_image_fetcher(cover_fetcher_og.clone());
+
+    let rec_og = repo
+        .create(Recipe::new_processing("default", "解析中", None, None))
+        .await
+        .unwrap();
+    p_og.execute(PipelineJob {
+        recipe_id: rec_og.id,
+        owner_id: "default".to_string(),
+        caption: Some("OGフォールバック".to_string()),
+        source_url: Some("https://www.instagram.com/reel/NO_POSTER_1/".to_string()),
+        source_author: None,
+        media_url: None,
+        inline_media: None,
+        reply_to_instagram_sender: None,
+    })
+    .await;
+
+    let saved_og = repo.get("default", rec_og.id).await.unwrap().unwrap();
+    assert_eq!(saved_og.status, RecipeStatus::Ready);
+    assert_eq!(
+        saved_og.cover_image.as_deref(),
+        Some(expected_og_cover.as_str())
+    );
+    assert!(cover_fetcher_og.seen_poster_urls.lock().unwrap().is_empty());
+    assert_eq!(cover_fetcher_og.seen_og_urls.lock().unwrap().len(), 1);
+
+    // 4. Poster download error OR disallowed poster URL from custom resolver -> falls back to og:image.
+    for (label, poster_url, poster_res, expect_poster_called) in [
+        (
+            "poster_fetch_err",
+            valid_poster_url,
+            MockOgResult::Error("CDN 403".to_string()),
+            true,
+        ),
+        (
+            "poster_disallowed_url",
+            "https://evil.example.com/steal.jpg",
+            MockOgResult::Media(TemporaryMedia {
+                bytes: raw_poster_jpeg.clone(),
+                mime_type: "image/jpeg".to_string(),
+            }),
+            false,
+        ),
+    ] {
+        let cf = Arc::new(MockPosterAndOgFetcher::new(
+            poster_res,
+            MockOgResult::Media(TemporaryMedia {
+                bytes: raw_og_jpeg.clone(),
+                mime_type: "image/jpeg".to_string(),
+            }),
+        ));
+        let p = RecipePipeline::new(
+            repo.clone(),
+            Arc::new(MockAiClient::new(
+                Some(Ok(sample_extracted(&format!("Fallback:{label}"), false))),
+                None,
+            )),
+            Arc::new(MockMediaFetcher::err("unused")),
+            Arc::new(MockThumbnailExtractor::returning(None)),
+            Arc::new(RecordingMessenger::default()),
+            "https://magician.example.com".to_string(),
+        )
+        .with_embed_video_resolver(Arc::new(MockEmbedMediaResolver::resolved(
+            None,
+            Some(poster_url),
+        )))
+        .with_og_image_fetcher(cf.clone());
+
+        let rec = repo
+            .create(Recipe::new_processing("default", "解析中", None, None))
+            .await
+            .unwrap();
+        p.execute(PipelineJob {
+            recipe_id: rec.id,
+            owner_id: "default".to_string(),
+            caption: Some("エラー時OGフォールバック".to_string()),
+            source_url: Some(format!("https://www.instagram.com/reel/P_ERR_{label}/")),
+            source_author: None,
+            media_url: None,
+            inline_media: None,
+            reply_to_instagram_sender: None,
+        })
+        .await;
+
+        let saved = repo.get("default", rec.id).await.unwrap().unwrap();
+        assert_eq!(saved.status, RecipeStatus::Ready, "case {label}");
+        assert_eq!(
+            saved.cover_image.as_deref(),
+            Some(expected_og_cover.as_str()),
+            "expected og:image fallback for {label}"
+        );
+        assert_eq!(
+            !cf.seen_poster_urls.lock().unwrap().is_empty(),
+            expect_poster_called,
+            "unexpected poster call state for {label}"
+        );
+        assert_eq!(cf.seen_og_urls.lock().unwrap().len(), 1);
+    }
+
+    // 5. AUTO_COVER_THUMBNAIL=false (NoopThumbnailExtractor + NoopOgImageFetcher) keeps cover_image=None
+    //    even when embed resolver returns a poster_url.
+    let rec_disabled = repo
+        .create(Recipe::new_processing("default", "解析中", None, None))
+        .await
+        .unwrap();
+    let p_disabled = RecipePipeline::new(
+        repo.clone(),
+        Arc::new(MockAiClient::new(
+            Some(Ok(sample_extracted("サムネ無効時ポスター非取得", false))),
+            None,
+        )),
+        Arc::new(MockMediaFetcher::err("unused")),
+        Arc::new(NoopThumbnailExtractor),
+        Arc::new(RecordingMessenger::default()),
+        "https://magician.example.com".to_string(),
+    )
+    .with_embed_video_resolver(Arc::new(MockEmbedMediaResolver::resolved(
+        None,
+        Some(valid_poster_url),
+    )))
+    .with_og_image_fetcher(Arc::new(NoopOgImageFetcher));
+    p_disabled
+        .execute(PipelineJob {
+            recipe_id: rec_disabled.id,
+            owner_id: "default".to_string(),
+            caption: Some("サムネ無効".to_string()),
+            source_url: Some("https://www.instagram.com/reel/NO_AUTO_POSTER/".to_string()),
+            source_author: None,
+            media_url: None,
+            inline_media: None,
+            reply_to_instagram_sender: None,
+        })
+        .await;
+    let saved_disabled = repo.get("default", rec_disabled.id).await.unwrap().unwrap();
+    assert_eq!(saved_disabled.status, RecipeStatus::Ready);
+    assert_eq!(saved_disabled.cover_image, None);
+
+    // 6. User-specified cover_image is never overwritten by embed poster fallback.
+    let user_cover = format!(
+        "data:image/jpeg;base64,{}",
+        BASE64_STANDARD.encode(b"\xff\xd8\xff\xe0user-uploaded-photo")
+    );
+    let rec_user = repo
+        .create(
+            Recipe::new_processing("default", "解析中", None, None)
+                .with_cover_image(Some(user_cover.clone())),
+        )
+        .await
+        .unwrap();
+    pipeline1
+        .execute(PipelineJob {
+            recipe_id: rec_user.id,
+            owner_id: "default".to_string(),
+            caption: Some("手動写真維持".to_string()),
+            source_url: Some("https://www.instagram.com/reel/USER_PHOTO_POSTER/".to_string()),
+            source_author: None,
+            media_url: None,
+            inline_media: None,
+            reply_to_instagram_sender: None,
+        })
+        .await;
+    let saved_user = repo.get("default", rec_user.id).await.unwrap().unwrap();
+    assert_eq!(saved_user.status, RecipeStatus::Ready);
+    assert_eq!(saved_user.cover_image.as_deref(), Some(user_cover.as_str()));
+
+    // 7. When BOTH video_url and poster_url are resolved AND Stage 2 succeeds with a cover frame,
+    //    Stage 2 best-frame takes priority: neither poster fetch nor og:image fetch is called.
+    let stage2_best_frame = format!(
+        "data:image/jpeg;base64,{}",
+        BASE64_STANDARD.encode(b"\xff\xd8\xff\xe0stage2-best-frame-wins")
+    );
+    let cf_unused_both = Arc::new(MockPosterAndOgFetcher::new(
+        MockOgResult::Media(TemporaryMedia {
+            bytes: raw_poster_jpeg.clone(),
+            mime_type: "image/jpeg".to_string(),
+        }),
+        MockOgResult::Media(TemporaryMedia {
+            bytes: raw_og_jpeg.clone(),
+            mime_type: "image/jpeg".to_string(),
+        }),
+    ));
+    let p_both = RecipePipeline::new(
+        repo.clone(),
+        Arc::new(MockAiClient::new(
+            Some(Ok(sample_extracted("仮", false))),
+            Some(Ok(sample_extracted("動画完成カット優先", false))),
+        )),
+        Arc::new(MockMediaFetcher::ok(vec![0, 0, 0, 24], "video/mp4")),
+        Arc::new(MockThumbnailExtractor::returning(Some(
+            stage2_best_frame.clone(),
+        ))),
+        Arc::new(RecordingMessenger::default()),
+        "https://magician.example.com".to_string(),
+    )
+    .with_embed_video_resolver(Arc::new(MockEmbedMediaResolver::resolved(
+        Some(valid_mp4_url),
+        Some(valid_poster_url),
+    )))
+    .with_og_image_fetcher(cf_unused_both.clone());
+    let rec_both = repo
+        .create(Recipe::new_processing("default", "解析中", None, None))
+        .await
+        .unwrap();
+    p_both
+        .execute(PipelineJob {
+            recipe_id: rec_both.id,
+            owner_id: "default".to_string(),
+            caption: Some("動画＋ポスター両方あり".to_string()),
+            source_url: Some("https://www.instagram.com/reel/BOTH_S2_WINS/".to_string()),
+            source_author: None,
+            media_url: None,
+            inline_media: None,
+            reply_to_instagram_sender: None,
+        })
+        .await;
+    let saved_both = repo.get("default", rec_both.id).await.unwrap().unwrap();
+    assert_eq!(saved_both.status, RecipeStatus::Ready);
+    assert_eq!(
+        saved_both.cover_image.as_deref(),
+        Some(stage2_best_frame.as_str())
+    );
+    assert!(cf_unused_both.seen_poster_urls.lock().unwrap().is_empty());
+    assert!(cf_unused_both.seen_og_urls.lock().unwrap().is_empty());
+
+    // 8. Poster fetch returning Ok(None) (e.g. non-image magic bytes) OR oversized raw bytes that
+    //    cannot be encoded both fall back cleanly to og:image.
+    let mut oversized_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0];
+    oversized_jpeg.resize(MAX_COVER_IMAGE_LEN, 0xAB);
+    for (label, poster_res) in [
+        ("poster_ok_none", MockOgResult::Empty),
+        (
+            "poster_oversized_unencoded",
+            MockOgResult::Media(TemporaryMedia {
+                bytes: oversized_jpeg,
+                mime_type: "image/jpeg".to_string(),
+            }),
+        ),
+    ] {
+        let cf = Arc::new(MockPosterAndOgFetcher::new(
+            poster_res,
+            MockOgResult::Media(TemporaryMedia {
+                bytes: raw_og_jpeg.clone(),
+                mime_type: "image/jpeg".to_string(),
+            }),
+        ));
+        let p = RecipePipeline::new(
+            repo.clone(),
+            Arc::new(MockAiClient::new(
+                Some(Ok(sample_extracted(&format!("Fallback:{label}"), false))),
+                None,
+            )),
+            Arc::new(MockMediaFetcher::err("unused")),
+            Arc::new(MockThumbnailExtractor::returning(None)),
+            Arc::new(RecordingMessenger::default()),
+            "https://magician.example.com".to_string(),
+        )
+        .with_embed_video_resolver(Arc::new(MockEmbedMediaResolver::resolved(
+            None,
+            Some(valid_poster_url),
+        )))
+        .with_og_image_fetcher(cf.clone());
+
+        let rec = repo
+            .create(Recipe::new_processing("default", "解析中", None, None))
+            .await
+            .unwrap();
+        p.execute(PipelineJob {
+            recipe_id: rec.id,
+            owner_id: "default".to_string(),
+            caption: Some("ポスター空・サイズ超過時OGフォールバック".to_string()),
+            source_url: Some(format!("https://www.instagram.com/reel/P_FB_{label}/")),
+            source_author: None,
+            media_url: None,
+            inline_media: None,
+            reply_to_instagram_sender: None,
+        })
+        .await;
+        let saved = repo.get("default", rec.id).await.unwrap().unwrap();
+        assert_eq!(saved.status, RecipeStatus::Ready, "case {label}");
+        assert_eq!(
+            saved.cover_image.as_deref(),
+            Some(expected_og_cover.as_str()),
+            "expected og:image fallback for {label}"
+        );
+        assert_eq!(cf.seen_poster_urls.lock().unwrap().len(), 1);
+        assert_eq!(cf.seen_og_urls.lock().unwrap().len(), 1);
+    }
+
+    // 9. Direct media_url fails Stage 2 -> lazily resolves embed poster once when OgImageFetcher is enabled,
+    //    and skips embed resolution entirely when OgImageFetcher is disabled (AUTO_COVER_THUMBNAIL=false).
+    let lazy_resolver = Arc::new(MockEmbedMediaResolver::resolved(
+        None,
+        Some(valid_poster_url),
+    ));
+    let lazy_cf = Arc::new(MockPosterAndOgFetcher::new(
+        MockOgResult::Media(TemporaryMedia {
+            bytes: raw_poster_jpeg.clone(),
+            mime_type: "image/jpeg".to_string(),
+        }),
+        MockOgResult::Media(TemporaryMedia {
+            bytes: raw_og_jpeg.clone(),
+            mime_type: "image/jpeg".to_string(),
+        }),
+    ));
+    let p_lazy = RecipePipeline::new(
+        repo.clone(),
+        Arc::new(MockAiClient::new(
+            Some(Ok(sample_extracted(
+                "DM添付失敗時の遅延ポスター解決",
+                false,
+            ))),
+            Some(Ok(sample_extracted("unused", false))),
+        )),
+        Arc::new(MockMediaFetcher::err("direct media expired")),
+        Arc::new(MockThumbnailExtractor::returning(None)),
+        Arc::new(RecordingMessenger::default()),
+        "https://magician.example.com".to_string(),
+    )
+    .with_embed_video_resolver(lazy_resolver.clone())
+    .with_og_image_fetcher(lazy_cf.clone());
+    let rec_lazy = repo
+        .create(Recipe::new_processing("default", "解析中", None, None))
+        .await
+        .unwrap();
+    p_lazy
+        .execute(PipelineJob {
+            recipe_id: rec_lazy.id,
+            owner_id: "default".to_string(),
+            caption: Some("DM直接メディア期限切れ".to_string()),
+            source_url: Some("https://www.instagram.com/reel/LAZY_DIRECT_1/".to_string()),
+            source_author: None,
+            media_url: Some("https://lookaside.fbsbx.com/expired.mp4".to_string()),
+            inline_media: None,
+            reply_to_instagram_sender: None,
+        })
+        .await;
+    let saved_lazy = repo.get("default", rec_lazy.id).await.unwrap().unwrap();
+    assert_eq!(saved_lazy.status, RecipeStatus::Ready);
+    assert_eq!(
+        saved_lazy.cover_image.as_deref(),
+        Some(expected_poster_cover.as_str())
+    );
+    assert_eq!(lazy_resolver.seen_urls.lock().unwrap().len(), 1);
+    assert_eq!(lazy_cf.seen_poster_urls.lock().unwrap().len(), 1);
+    assert!(lazy_cf.seen_og_urls.lock().unwrap().is_empty());
+
+    let unused_lazy_resolver = Arc::new(MockEmbedMediaResolver::resolved(
+        None,
+        Some(valid_poster_url),
+    ));
+    let p_lazy_disabled = RecipePipeline::new(
+        repo.clone(),
+        Arc::new(MockAiClient::new(
+            Some(Ok(sample_extracted("サムネ無効DM失敗", false))),
+            Some(Ok(sample_extracted("unused", false))),
+        )),
+        Arc::new(MockMediaFetcher::err("direct media expired")),
+        Arc::new(NoopThumbnailExtractor),
+        Arc::new(RecordingMessenger::default()),
+        "https://magician.example.com".to_string(),
+    )
+    .with_embed_video_resolver(unused_lazy_resolver.clone())
+    .with_og_image_fetcher(Arc::new(NoopOgImageFetcher));
+    let rec_lazy_off = repo
+        .create(Recipe::new_processing("default", "解析中", None, None))
+        .await
+        .unwrap();
+    p_lazy_disabled
+        .execute(PipelineJob {
+            recipe_id: rec_lazy_off.id,
+            owner_id: "default".to_string(),
+            caption: Some("サムネ無効DM失敗".to_string()),
+            source_url: Some("https://www.instagram.com/reel/LAZY_DIRECT_OFF/".to_string()),
+            source_author: None,
+            media_url: Some("https://lookaside.fbsbx.com/expired.mp4".to_string()),
+            inline_media: None,
+            reply_to_instagram_sender: None,
+        })
+        .await;
+    let saved_lazy_off = repo.get("default", rec_lazy_off.id).await.unwrap().unwrap();
+    assert_eq!(saved_lazy_off.status, RecipeStatus::Ready);
+    assert_eq!(saved_lazy_off.cover_image, None);
+    assert!(
+        unused_lazy_resolver.seen_urls.lock().unwrap().is_empty(),
+        "embed resolver must NOT be called lazily when OgImageFetcher is disabled"
+    );
+
+    // 10. Real ffmpeg compresses an embed poster PNG into a lightweight JPEG data URL.
+    let probe = std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output();
+    if !matches!(probe, Ok(out) if out.status.success()) {
+        eprintln!(
+            "skipping real ffmpeg poster compression sub-assertion: ffmpeg binary not available"
+        );
+        return;
+    }
+
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let tmp_dir = TempDirGuard(
+        std::env::temp_dir().join(format!("magician-poster-ffmpeg-{}", Uuid::new_v4())),
+    );
+    std::fs::create_dir_all(&tmp_dir.0).unwrap();
+    let png_path = tmp_dir.0.join("poster.png");
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x480:rate=1:duration=1",
+            "-frames:v",
+            "1",
+        ])
+        .arg(&png_path)
+        .status()
+        .expect("ffmpeg should generate sample poster PNG");
+    assert!(status.success());
+    let png_bytes = std::fs::read(&png_path).unwrap();
+    assert!(!png_bytes.is_empty());
+
+    let cf_real = Arc::new(MockPosterAndOgFetcher::new(
+        MockOgResult::Media(TemporaryMedia {
+            bytes: png_bytes,
+            mime_type: "image/png".to_string(),
+        }),
+        MockOgResult::Media(TemporaryMedia {
+            bytes: raw_og_jpeg,
+            mime_type: "image/jpeg".to_string(),
+        }),
+    ));
+    let p_real = RecipePipeline::new(
+        repo.clone(),
+        Arc::new(MockAiClient::new(
+            Some(Ok(sample_extracted("実ffmpegポスター圧縮レシピ", false))),
+            None,
+        )),
+        Arc::new(MockMediaFetcher::err("unused")),
+        Arc::new(FfmpegThumbnailExtractor::new().with_temp_dir(tmp_dir.0.clone())),
+        Arc::new(RecordingMessenger::default()),
+        "https://magician.example.com".to_string(),
+    )
+    .with_embed_video_resolver(Arc::new(MockEmbedMediaResolver::resolved(
+        None,
+        Some(valid_poster_url),
+    )))
+    .with_og_image_fetcher(cf_real.clone());
+
+    let rec_real = repo
+        .create(Recipe::new_processing("default", "解析中", None, None))
+        .await
+        .unwrap();
+    p_real
+        .execute(PipelineJob {
+            recipe_id: rec_real.id,
+            owner_id: "default".to_string(),
+            caption: Some("ポスター圧縮".to_string()),
+            source_url: Some("https://www.instagram.com/reel/REAL_POSTER_FFMPEG/".to_string()),
+            source_author: None,
+            media_url: None,
+            inline_media: None,
+            reply_to_instagram_sender: None,
+        })
+        .await;
+
+    let saved_real = repo.get("default", rec_real.id).await.unwrap().unwrap();
+    assert_eq!(saved_real.status, RecipeStatus::Ready);
+    let cover = saved_real
+        .cover_image
+        .as_deref()
+        .expect("real ffmpeg should compress poster PNG to JPEG cover");
+    assert!(cover.starts_with("data:image/jpeg;base64,"));
+    assert!(validate_cover_image(cover).is_ok());
+    assert_eq!(cf_real.seen_poster_urls.lock().unwrap().len(), 1);
+    assert!(cf_real.seen_og_urls.lock().unwrap().is_empty());
 }
